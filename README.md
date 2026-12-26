@@ -1,9 +1,9 @@
-# Bangladesh Railway Four-Seat Assistant
+# Bangladesh Railway Smart Ticket Assistant
 
-A read-only Python and Playwright assistant for the official Bangladesh Railway
-e-ticket website. It identifies exactly four currently observed available seats
-from the currently visible seat map. It does not book seats or guarantee that a
-seat remains available after inspection.
+A Python and Playwright assistant for the official Bangladesh Railway
+e-ticket website. It can schedule a normal visible search, identify exactly
+four available seats, and select those exact seats after complete validation.
+It never completes payment or final booking.
 
 ## Features
 
@@ -11,10 +11,15 @@ seat remains available after inspection.
 - Verifies the exact official HTTPS Railway origin.
 - Inspects the visible homepage, login/workflow, train results, and seat map.
 - Requires a manually selected exact train and travel class.
-- Prefers four seats in one coach, then combines coaches.
+- Prefers four adjacent seats in one coach, then any four in one coach, then
+  combines coaches.
 - Uses two immediate local DOM observations to detect changed or conflicting seat state.
 - Reports mismatches, incomplete coach coverage, stale observations, and unsafe context.
-- Never logs in, solves CAPTCHA, clicks, refreshes, reserves, enters OTP, or pays.
+- Supports the scheduled `--run` workflow.
+- Searches the normal visible search form and matches only one exact train.
+- Supports adjacent seats, one-coach seats, and cross-coach seats.
+- Can click only the verified intended seat buttons and verify selected state.
+- Never logs in automatically, solves CAPTCHA, clicks BOOK NOW, reserves, enters OTP, or pays.
 
 ## System Requirements
 
@@ -49,6 +54,47 @@ open and leave the website at the page you want to inspect.
 
 ## Run the Application
 
+Configure `booking_config.json` with your exact requirements:
+
+```json
+{
+  "from": "Dhaka",
+  "to": "Cox's Bazar",
+  "journey_date": "30-Jan-2027",
+  "booking_open_date": "20-Jan-2027",
+  "booking_open_time": "08:00:00",
+  "timezone": "Asia/Dhaka",
+  "train_name": "COX'S BAZAR EXPRESS",
+  "travel_class": "AC_S",
+  "passenger_count": 4
+}
+```
+
+Start the complete scheduled workflow:
+
+```powershell
+.\venv\Scripts\python.exe .\main.py --run
+```
+
+Use another configuration file:
+
+```powershell
+.\venv\Scripts\python.exe .\main.py --run --config "C:\path\to\booking.json"
+```
+
+The application validates the configuration, displays it, and waits for an
+explicit `y` confirmation before waiting for the configured Bangladesh local
+opening time. This is the command that can perform the configured visible
+search and attempt seat selection. If the booking page requires `BOOK NOW` to
+open its seat map, it pauses for you to open the map manually; it never clicks
+`BOOK NOW`.
+Before each seat click, the workflow rechecks that seat's visible state and
+requires it to be enabled and reliably classified as `AVAILABLE`. It verifies
+the visible `SELECTED` state after each click. On failure, it attempts rollback
+only for seats whose selection by this assistant was confirmed; if rollback
+cannot be verified safely, it stops and reports the possible partial selection
+for manual inspection.
+
 Check the Edge connection:
 
 ```powershell
@@ -74,6 +120,13 @@ Inspect a seat map after manually opening it in Edge:
 .\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S
 ```
 
+This inspection may change and restore the visible coach selector to inspect
+listed coaches. It never clicks seats or `BOOK NOW`.
+Seat-map context is verified from the visible seat-map modal and the uniquely
+selected train/class result; a visible heading is supporting evidence, not the
+sole context check. If that link is missing or ambiguous, inspection fails
+closed.
+
 For multiple visible trains, supply the exact full heading:
 
 ```powershell
@@ -86,11 +139,15 @@ Optionally cross-check the journey date:
 .\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S --train "PARJOTAK EXPRESS (816)" --journey-date "04-Jan-2027"
 ```
 
-Run the full read-only workflow:
+Inspect the current booking results and (when `--class` is supplied) the
+visible seat map:
 
 ```powershell
 .\venv\Scripts\python.exe .\main.py --full --class AC_S --train "PARJOTAK EXPRESS (816)"
 ```
+
+`--full` only inspects; it may change and restore the visible coach selector,
+but never selects seats or clicks `BOOK NOW`. Only `--run` attempts seat selection.
 
 Show CLI help:
 
@@ -101,10 +158,11 @@ Show CLI help:
 ## Four-Seat Recommendation Rules
 
 1. Use only one exact train, journey date, and travel class.
-2. Prefer four unique `AVAILABLE` seats in one coach.
-3. Otherwise combine unique `AVAILABLE` seats across multiple coaches.
-4. Return insufficient availability if fewer than four are reliably available.
-5. Withhold results for malformed IDs, duplicate conflicts, missing context,
+2. Prefer four consecutive `AVAILABLE` seat numbers in one coach.
+3. Otherwise prefer four unique `AVAILABLE` seats in one coach.
+4. Otherwise combine unique `AVAILABLE` seats across multiple coaches.
+5. Return insufficient availability if fewer than four are reliably available.
+6. Withhold results for malformed IDs, duplicate conflicts, missing context,
    coach coverage gaps, or differing observations.
 
 ## Seat Status Definitions
@@ -121,31 +179,46 @@ change immediately because of concurrent Railway users.
 
 ## Concurrent Activity and Mismatches
 
-The inspector takes at most two immediate, read-only DOM snapshots of the already
-visible page. It never refreshes, polls, or sends Railway requests. A changed
-seat becomes `UNKNOWN`; class and coach count mismatches are warnings. Mismatches
-may be caused by concurrent activity, stale data, or inconsistent page data, but
-the application never claims a cause.
+The inspector takes two immediate, read-only DOM snapshots for the initially
+visible map and two observations for each coach it navigates to. It never
+refreshes, polls, or sends Railway requests. Individual seat states are the
+source for recommendations: only reliably observed `AVAILABLE` seats count.
+A changed seat becomes `UNKNOWN`; class-availability and coach-selector count
+mismatches are informational and do not override seat states. The selector's
+displayed count is not treated as a selectable-seat count. Class-level
+availability is a coarse maximum indicator; a value below four prevents a
+four-seat recommendation, but a difference from observed buttons does not
+invalidate their individual states. Mismatches may be caused by concurrent
+activity, stale data, or inconsistent page data, but the application never
+claims a cause.
 
 ## Manual Booking Workflow
 
 1. Start Edge with `start_edge.ps1`.
 2. Log in and solve CAPTCHA manually.
-3. Search and open the desired exact train and class manually.
-4. Run the read-only seat-map command.
-5. Review the suggested four-seat snapshot.
-6. Manually verify and select seats in Edge.
-7. Complete OTP and payment manually.
+3. Confirm `booking_config.json` before running `--run`.
+4. Keep Edge open at the official Railway homepage or search form.
+5. The application waits locally without refreshing or repeatedly polling.
+6. At the configured time, it uses the normal visible search form.
+7. It matches the exact configured train, route, journey date, and class.
+8. It requires the manually opened seat map; it does not click BOOK NOW.
+9. It selects only the verified intended four seat buttons.
+10. It stops and asks you to complete OTP, payment, and final confirmation manually.
 
 ## Safety Limitations
 
-The application does not click `BOOK NOW`, change coaches, click seats, submit
-forms, reserve tickets, enter OTP, or make payments. Authentication cookies,
-tokens, and credentials are never printed or stored by this application.
+The application does not click `BOOK NOW`, submit final forms, reserve tickets,
+enter OTP, make payments, or complete final confirmation. It may use the normal
+visible search form and coach selector and may click only four already verified
+seat-number buttons. Authentication cookies, tokens, and credentials are never
+printed or stored by this application.
 
-`LOGIN_WORKFLOW_MATCHED` is not an independent authentication guarantee. Visible
-search results can satisfy the existing workflow gate, but authentication should
-be independently established by what the user sees in Edge.
+Authentication is verified only from the visible official-site navigation:
+`Verify Ticket` must link to `/verify-ticket`, `Login` and `Register` must be
+absent, and a non-empty user-name indicator must be the final navigation item.
+Both visible `Login` and `Register` links identify the logged-out state.
+Incomplete or contradictory navigation, public search controls, and visible
+train results alone do not verify authentication.
 
 The application is not a live guarantee of availability and is not an automated
 booking system.
@@ -189,7 +262,8 @@ Railway verification.
 ## Known Limitations
 
 - Live Railway DOM structures can change; unexpected structures stop safely.
-- The application can inspect only the currently visible page and coach.
+- The application can inspect only the current visible seat map and coaches
+  reachable through its visible native selector.
 - A displayed ticket count is not proof of actual selectable seats.
 - Cross-coach recommendations require every listed coach to be reliably observed.
 - The second snapshot is immediate and cannot guarantee future availability.

@@ -36,6 +36,7 @@ class SeatStatus(Enum):
 
 class RecommendationStatus(Enum):
     SINGLE_COACH = "single_coach"
+    ADJACENT_SEATS = "adjacent_seats"
     MULTIPLE_COACHES = "multiple_coaches"
     INSUFFICIENT_AVAILABILITY = "insufficient_availability"
     INVALID_SEAT_MAP = "invalid_seat_map"
@@ -363,6 +364,38 @@ def recommend_four_seats(
             key=lambda seat: (_normalized(seat.seat_id), seat.seat_id),
         )
         if len(coach_seats) >= REQUIRED_SEAT_COUNT:
+            by_prefix: dict[str, list[tuple[int, SeatRecord]]] = {}
+            for seat in coach_seats:
+                match = re.fullmatch(r"^(.+?)[-_]?(\d+)$", seat.seat_id, re.I)
+                if match:
+                    prefix = _normalized(match.group(1))
+                    by_prefix.setdefault(prefix, []).append(
+                        (int(match.group(2)), seat)
+                    )
+            for prefix in sorted(by_prefix):
+                numbered = sorted(by_prefix[prefix], key=lambda item: item[0])
+                for index in range(len(numbered) - REQUIRED_SEAT_COUNT + 1):
+                    group = numbered[index:index + REQUIRED_SEAT_COUNT]
+                    numbers = [number for number, _ in group]
+                    if numbers == list(range(numbers[0], numbers[0] + REQUIRED_SEAT_COUNT)):
+                        recommended = tuple(
+                            RecommendedSeat(
+                                coach=coach_names[coach_key],
+                                seat_id=seat.seat_id,
+                            )
+                            for _, seat in group
+                        )
+                        return _recommendation(
+                            RecommendationStatus.ADJACENT_SEATS,
+                            train.strip(),
+                            journey_date.strip(),
+                            travel_class.strip(),
+                            recommended,
+                            available_count,
+                            "Four consecutive available seats are available in "
+                            "one coach.",
+                        )
+
             recommended = tuple(
                 RecommendedSeat(coach=coach_names[coach_key], seat_id=seat.seat_id)
                 for seat in coach_seats[:REQUIRED_SEAT_COUNT]

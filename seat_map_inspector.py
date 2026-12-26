@@ -7,7 +7,11 @@ import re
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 from typing import Any
 
-from playwright.sync_api import Page
+from playwright.sync_api import (
+    Error as PlaywrightError,
+    Page,
+    TimeoutError as PlaywrightTimeoutError,
+)
 
 from booking_inspector import BookingInspection, inspect_booking_page
 from browser_manager import (
@@ -47,6 +51,14 @@ class SeatMapInspectionStatus(Enum):
     INCOMPLETE = "incomplete"
     UNEXPECTED_DOM = "unexpected_dom"
     INSPECTED = "inspected"
+
+
+class CoachInspectionState(Enum):
+    FULLY_INSPECTED = "fully_inspected"
+    GENUINELY_EMPTY = "genuinely_empty"
+    UNINSPECTED = "uninspected"
+    UNREADABLE = "unreadable"
+    CONFLICTING = "conflicting"
 
 
 @dataclass(frozen=True)
@@ -107,6 +119,22 @@ class SeatMapInspection:
     recommendation: SeatRecommendation | None
     message: str
     observed_at: datetime | None = None
+    coach_coverage: tuple["CoachCoverage", ...] = ()
+    empty_coaches: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CoachCoverage:
+    coach: str
+    state: CoachInspectionState
+    reason: str
+
+
+@dataclass(frozen=True)
+class CoachMapObservation:
+    coach: str
+    state: CoachInspectionState
+    snapshot: dict[str, Any] | None
 
 
 _VISIBLE_SEAT_MAP_DOM_SCRIPT = r"""resultSelector => {
@@ -119,27 +147,38 @@ _VISIBLE_SEAT_MAP_DOM_SCRIPT = r"""resultSelector => {
     (element && (element.innerText || element.textContent) || '')
       .trim().replace(/\s+/g, ' ');
   const seatIdPattern = /^([A-Z][A-Z0-9_]*)-(\d+)$/i;
-  const headings = Array.from(document.querySelectorAll(
-    'h1, h2, [role="heading"]'
-  )).filter(isVisible);
-  const heading = headings.find(element =>
-    /^choose your seat\(s\)/i.test(cleanText(element))
+  const visibleSeatMapRoots = Array.from(
+    document.querySelectorAll('.seat-layout-view')
+  ).filter(isVisible);
+  const seatMapRoot = visibleSeatMapRoots.length === 1
+    ? visibleSeatMapRoots[0]
+    : null;
+  const headings = visibleSeatMapRoots.flatMap(root =>
+    Array.from(root.querySelectorAll(
+      'h1, h2, h3, h4, h5, h6, [role="heading"]'
+    )).filter(isVisible)
   );
-  const coachControl = Array.from(document.querySelectorAll(
-    'select, [role="combobox"]'
-  ))
-    .filter(isVisible)
-    .find(element => {
-      const associatedLabels = element.labels
-        ? Array.from(element.labels).map(cleanText).filter(Boolean)
-        : [];
-      const name = element.getAttribute('aria-label') ||
-        associatedLabels[0] ||
-        element.getAttribute('name') ||
-        element.id ||
-        cleanText(element);
-      return /^select coach$/i.test(name.trim());
-    });
+  const heading = headings.find(element =>
+    /^(?:choose|select)\s+(?:your\s+)?seats?(?:\s*\(s\))?/i.test(
+      cleanText(element)
+    )
+  );
+  const coachControls = visibleSeatMapRoots.flatMap(root =>
+    Array.from(root.querySelectorAll('select, [role="combobox"]'))
+      .filter(isVisible)
+      .filter(element => {
+        const associatedLabels = element.labels
+          ? Array.from(element.labels).map(cleanText).filter(Boolean)
+          : [];
+        const name = element.getAttribute('aria-label') ||
+          associatedLabels[0] ||
+          element.getAttribute('name') ||
+          element.id ||
+          cleanText(element);
+        return /^select coach$/i.test(name.trim());
+      })
+  );
+  const coachControl = coachControls.length === 1 ? coachControls[0] : null;
 
   const coachOptions = [];
   let selectedCoachLabel = null;
@@ -169,15 +208,47 @@ _VISIBLE_SEAT_MAP_DOM_SCRIPT = r"""resultSelector => {
     }
   }
 
+  const selectedSeatClasses = Array.from(document.querySelectorAll(
+    '.single-seat-class.selected-seat-type.selected'
+  )).filter(isVisible);
+  const seatClass = selectedSeatClasses.length === 1
+    ? selectedSeatClasses[0]
+    : null;
+  const resultCard = seatClass
+    ? seatClass.closest(resultSelector)
+    : null;
+  const trainHeading = resultCard
+    ? resultCard.querySelector('h2')
+    : null;
+  const className = seatClass
+    ? seatClass.querySelector('.seat-class-name')
+    : null;
+  const journeyDate = resultCard
+    ? resultCard.querySelector('.journey-start .journey-date')
+    : null;
+  const trainName = trainHeading && isVisible(resultCard) && isVisible(trainHeading)
+    ? cleanText(trainHeading) || null
+    : null;
+  const journeyDateLabel = journeyDate && isVisible(journeyDate)
+    ? cleanText(journeyDate) || null
+    : null;
+  const travelClass = className && isVisible(className)
+    ? cleanText(className) || null
+    : null;
+
   let coachLabel = null;
-  for (const element of document.querySelectorAll('span, div, p, small')) {
-    if (!isVisible(element)) continue;
-    const match = cleanText(element).match(
-      /^COACH\s*:\s*([A-Z][A-Z0-9_-]*)$/i
-    );
-    if (match) {
-      coachLabel = match[1];
-      break;
+  if (seatMapRoot) {
+    for (const element of seatMapRoot.querySelectorAll(
+      'span, div, p, small'
+    )) {
+      if (!isVisible(element)) continue;
+      const match = cleanText(element).match(
+        /^COACH\s*:\s*([A-Z][A-Z0-9_-]*)$/i
+      );
+      if (match) {
+        coachLabel = match[1];
+        break;
+      }
     }
   }
 
@@ -203,9 +274,11 @@ _VISIBLE_SEAT_MAP_DOM_SCRIPT = r"""resultSelector => {
     return [...new Set(found)];
   };
 
+  const floors = seatMapRoot
+    ? Array.from(seatMapRoot.querySelectorAll('[id^="floor-"]'))
+        .filter(isVisible)
+    : [];
   const seatButtons = [];
-  const floors = Array.from(document.querySelectorAll('[id^="floor-"]'))
-    .filter(isVisible);
   for (const floor of floors) {
     for (const element of Array.from(floor.querySelectorAll(
       'button, [role="button"]'
@@ -246,29 +319,32 @@ _VISIBLE_SEAT_MAP_DOM_SCRIPT = r"""resultSelector => {
     }
   }
 
-  let trainName = null;
-  let journeyDateLabel = null;
-  let travelClass = null;
-  if (heading) {
-    const cards = Array.from(document.querySelectorAll(resultSelector))
-      .filter(card => isVisible(card) && card.contains(heading));
-    if (cards.length === 1) {
-      const card = cards[0];
-      const trainHeading = card.querySelector('h2');
-      if (trainHeading && isVisible(trainHeading)) {
-        trainName = cleanText(trainHeading) || null;
-      }
-      const date = card.querySelector('.journey-start .journey-date');
-      if (date && isVisible(date)) journeyDateLabel = cleanText(date) || null;
-    }
-    const seatClass = heading.closest('.single-seat-class');
-    const className = seatClass
-      ? seatClass.querySelector('.seat-class-name')
-      : null;
-    if (className && isVisible(className)) {
-      travelClass = cleanText(className) || null;
-    }
-  }
+  const emptyStateVisible = !!(seatMapRoot && Array.from(
+    seatMapRoot.querySelectorAll('[role="status"], p, span, div')
+  )
+    .filter(isVisible)
+    .some(element => [
+      'no seats in this coach',
+      'this coach has no seats',
+      'no seat map available for this coach',
+    ].includes(cleanText(element).toLowerCase())));
+  const seatMapContentVisible = (
+    (floors.length > 0 && seatButtons.length > 0) ||
+    (emptyStateVisible && seatButtons.length === 0)
+  );
+  const seatMapContextVisible = !!(
+    coachControl &&
+    seatMapRoot &&
+    seatMapRoot.contains(coachControl) &&
+    selectedSeatClasses.length === 1 &&
+    seatClass &&
+    resultCard &&
+    isVisible(seatClass) &&
+    isVisible(resultCard) &&
+    trainName &&
+    travelClass &&
+    seatMapContentVisible
+  );
 
   const legend = [];
   for (const element of document.querySelectorAll(
@@ -280,10 +356,10 @@ _VISIBLE_SEAT_MAP_DOM_SCRIPT = r"""resultSelector => {
       legend.push(text);
     }
   }
-
   return {
     headingVisible: !!heading,
-    coachControlVisible: !!coachControl,
+    seatMapContextVisible,
+    coachControlVisible: coachControls.length > 0,
     coachOptions,
     selectedCoachLabel,
     coachLabel,
@@ -293,6 +369,7 @@ _VISIBLE_SEAT_MAP_DOM_SCRIPT = r"""resultSelector => {
     journeyDateLabel,
     travelClass,
     legend: [...new Set(legend)],
+    emptyStateVisible,
   };
 }"""
 
@@ -339,7 +416,12 @@ def _valid_snapshot(snapshot: Any) -> bool:
         return False
     if any(
         not isinstance(snapshot.get(key), bool)
-        for key in ("headingVisible", "coachControlVisible")
+        for key in (
+            "headingVisible",
+            "seatMapContextVisible",
+            "coachControlVisible",
+            "emptyStateVisible",
+        )
     ):
         return False
     if type(snapshot.get("floorCount")) is not int:
@@ -401,21 +483,61 @@ def _journey_date_from_page(url: str, override: str | None) -> str | None:
     return query_date
 
 
+def _date_parts(value: str) -> tuple[int | None, int, int] | None:
+    formats_with_year = (
+        "%d-%b-%Y",
+        "%Y-%m-%d",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%d %b %Y, %I:%M %p",
+        "%d %b %Y, %H:%M",
+        "%b %d, %Y",
+        "%B %d, %Y",
+    )
+    for date_format in formats_with_year:
+        try:
+            parsed = datetime.strptime(value.strip(), date_format).date()
+            return parsed.year, parsed.month, parsed.day
+        except ValueError:
+            continue
+
+    displayed_date = re.fullmatch(
+        r"(\d{1,2})\s+([A-Za-z]{3,9})(?:,\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?",
+        value.strip(),
+        re.IGNORECASE,
+    )
+    if not displayed_date:
+        return None
+    day = int(displayed_date.group(1))
+    month_name = displayed_date.group(2)
+    for month_format in ("%b", "%B"):
+        try:
+            month = datetime.strptime(month_name, month_format).month
+            date(2000, month, day)
+            return None, month, day
+        except ValueError:
+            continue
+    return None
+
+
 def _dates_match(first: str, second: str) -> bool:
-    formats = ("%d-%b-%Y", "%Y-%m-%d", "%d %b %Y")
-    parsed_dates: list[date] = []
-    for value in (first, second):
-        parsed = None
-        for date_format in formats:
-            try:
-                parsed = datetime.strptime(value.strip(), date_format).date()
-                break
-            except ValueError:
-                continue
-        if parsed is None:
-            return first.strip().casefold() == second.strip().casefold()
-        parsed_dates.append(parsed)
-    return parsed_dates[0] == parsed_dates[1]
+    first_parts = _date_parts(first)
+    second_parts = _date_parts(second)
+    if first_parts is None or second_parts is None:
+        return False
+
+    first_year, first_month, first_day = first_parts
+    second_year, second_month, second_day = second_parts
+    if first_year is None:
+        first_year = second_year
+    if second_year is None:
+        second_year = first_year
+    return (
+        first_year is not None
+        and first_year == second_year
+        and first_month == second_month
+        and first_day == second_day
+    )
 
 
 def _stopped_inspection(
@@ -509,6 +631,23 @@ def _coach_options(snapshot: dict[str, Any]) -> tuple[CoachOption, ...]:
     return tuple(options)
 
 
+def _coach_options_are_reliable(snapshot: dict[str, Any]) -> bool:
+    seen: set[str] = set()
+    for item in snapshot["coachOptions"]:
+        label = item["label"].strip()
+        if not label or label.casefold() in {
+            "select coach",
+            "choose coach",
+            "select a coach",
+        }:
+            continue
+        parsed = _parse_coach_option(label)
+        if parsed is None or parsed[0] in seen:
+            return False
+        seen.add(parsed[0])
+    return bool(seen)
+
+
 def _seat_observations(
     snapshot: dict[str, Any],
     selected_coach: str | None,
@@ -567,7 +706,7 @@ def _seat_map_context_matches(
     second: dict[str, Any],
 ) -> bool:
     context_keys = (
-        "headingVisible",
+        "seatMapContextVisible",
         "coachControlVisible",
         "coachOptions",
         "selectedCoachLabel",
@@ -576,8 +715,34 @@ def _seat_map_context_matches(
         "trainName",
         "journeyDateLabel",
         "travelClass",
+        "emptyStateVisible",
     )
     return all(first[key] == second[key] for key in context_keys)
+
+
+def _snapshot_structure_issues(
+    snapshot: dict[str, Any],
+    label: str,
+) -> tuple[str, ...]:
+    issues: list[str] = []
+    if not snapshot["seatMapContextVisible"]:
+        issues.append(
+            f"{label} could not link the visible coach selector and seat map "
+            "to the exact train/class result."
+        )
+    if not snapshot["coachControlVisible"]:
+        issues.append(f"{label} has no visible coach selector.")
+    if snapshot["emptyStateVisible"]:
+        if snapshot["seatButtons"]:
+            issues.append(
+                f"{label} reports an empty coach while seat buttons are visible."
+            )
+    else:
+        if snapshot["floorCount"] <= 0:
+            issues.append(f"{label} has no visible seat-map floor.")
+        if not snapshot["seatButtons"]:
+            issues.append(f"{label} has no visible seat buttons.")
+    return tuple(issues)
 
 
 def _reconcile_seat_observations(
@@ -646,6 +811,88 @@ def _reconcile_seat_observations(
     return tuple(reconciled), consistent
 
 
+def assess_coach_coverage(
+    options: tuple[CoachOption, ...],
+    summaries: tuple[CoachSeatSummary, ...],
+    fully_observed_coaches: set[str] | None = None,
+    explicitly_empty_coaches: set[str] | None = None,
+    unreadable_coaches: set[str] | None = None,
+) -> tuple[CoachCoverage, ...]:
+    observed = {
+        coach.upper()
+        for coach in (fully_observed_coaches or set())
+    }
+    empty = {
+        coach.upper()
+        for coach in (explicitly_empty_coaches or set())
+    }
+    unreadable = {
+        coach.upper()
+        for coach in (unreadable_coaches or set())
+    }
+    summary_by_coach = {
+        summary.coach.upper(): summary
+        for summary in summaries
+    }
+    coverage: list[CoachCoverage] = []
+    for option in options:
+        coach = option.coach.upper()
+        summary = summary_by_coach.get(coach)
+        if coach in unreadable:
+            coverage.append(
+                CoachCoverage(
+                    coach,
+                    CoachInspectionState.UNREADABLE,
+                    "The coach was selected, but its seat map could not be read reliably.",
+                )
+            )
+            continue
+        if coach not in observed:
+            coverage.append(
+                CoachCoverage(
+                    coach,
+                    CoachInspectionState.UNINSPECTED,
+                    "The coach was listed but its seat DOM was not explicitly inspected.",
+                )
+            )
+            continue
+        if summary is None:
+            coverage.append(
+                CoachCoverage(
+                    coach,
+                    CoachInspectionState.UNREADABLE,
+                    "The coach was inspected, but no readable seat summary was produced.",
+                )
+            )
+            continue
+        if summary.unknown_count:
+            coverage.append(
+                CoachCoverage(
+                    coach,
+                    CoachInspectionState.CONFLICTING,
+                    "The coach contains unknown or conflicting seat observations.",
+                )
+            )
+            continue
+        if coach in empty and not summary.seats:
+            coverage.append(
+                CoachCoverage(
+                    coach,
+                    CoachInspectionState.GENUINELY_EMPTY,
+                    "The coach was fully inspected and has no visible seats.",
+                )
+            )
+            continue
+        coverage.append(
+            CoachCoverage(
+                coach,
+                CoachInspectionState.FULLY_INSPECTED,
+                "The coach seat list was explicitly inspected.",
+            )
+        )
+    return tuple(coverage)
+
+
 def _coach_summaries(
     seats: tuple[SeatMapSeat, ...],
     options: tuple[CoachOption, ...],
@@ -699,8 +946,7 @@ def _recommendation_for_inspection(
     journey_date: str | None,
     travel_class: str,
     seats: tuple[SeatMapSeat, ...],
-    options: tuple[CoachOption, ...],
-    summaries: tuple[CoachSeatSummary, ...],
+    coverage: tuple[CoachCoverage, ...],
 ) -> tuple[bool, SeatRecommendation | None, str]:
     records = [
         SeatRecord(
@@ -715,26 +961,25 @@ def _recommendation_for_inspection(
         for seat in seats
         if seat.coach is not None and seat.seat_id is not None
     ]
-    observed_coaches = {seat.coach for seat in seats if seat.coach is not None}
-    coach_coverage_complete = bool(options) and all(
-        option.coach in observed_coaches for option in options
+    coach_coverage_complete = bool(coverage) and all(
+        item.state in {
+            CoachInspectionState.FULLY_INSPECTED,
+            CoachInspectionState.GENUINELY_EMPTY,
+        }
+        for item in coverage
     )
-    single_coach_has_four = any(
-        summary.available_count >= 4 for summary in summaries
-    )
-
     if not journey_date:
         return (
             coach_coverage_complete,
             None,
             "Journey date was not verified; no four-seat recommendation was made.",
         )
-    if not single_coach_has_four and not coach_coverage_complete:
+    if not coach_coverage_complete:
         return (
             False,
             None,
-            "Some coaches were not inspected. No combined or insufficient "
-            "availability conclusion was made.",
+            "Some coaches were not inspected reliably. No four-seat "
+            "recommendation was made.",
         )
 
     recommendation = recommend_four_seats(
@@ -752,6 +997,195 @@ def _recommendation_for_inspection(
     return coach_coverage_complete, recommendation, recommendation.explanation
 
 
+def inspect_visible_coach_maps(
+    page: Page,
+    coach_options: tuple[CoachOption, ...],
+) -> tuple[CoachMapObservation, ...]:
+    """Inspect listed native coach options and restore the original selection."""
+    if not hasattr(page, "locator"):
+        return ()
+
+    controls = page.locator("select, [role='combobox']")
+    control = None
+    for index in range(controls.count()):
+        candidate = controls.nth(index)
+        label = candidate.evaluate(
+            """element => {
+              const labels = element.labels
+                ? Array.from(element.labels).map(label => label.innerText || '')
+                : [];
+              return (
+                element.getAttribute('aria-label') ||
+                labels[0] ||
+                element.getAttribute('name') ||
+                element.id ||
+                ''
+              ).trim();
+            }"""
+        )
+        if "select coach" in str(label).casefold():
+            control = candidate
+            break
+    if control is None:
+        return ()
+
+    if control.evaluate("element => element.tagName") != "SELECT":
+        return ()
+    original = control.input_value()
+    observations: list[CoachMapObservation] = []
+    try:
+        for option in coach_options:
+            option_label = (
+                f"{option.coach} - {option.displayed_seat_count} Seat(s)"
+                if option.displayed_seat_count is not None
+                else option.coach
+            )
+            try:
+                control.select_option(label=option_label)
+                page.wait_for_function(
+                    """expectedCoach => {
+                      const control = Array.from(document.querySelectorAll('select'))
+                        .find(element => {
+                          const labels = element.labels
+                            ? Array.from(element.labels).map(item => item.innerText || '')
+                            : [];
+                          return (
+                            element.getAttribute('aria-label') ||
+                            labels[0] ||
+                            element.getAttribute('name') ||
+                            element.id ||
+                            ''
+                          ).toLowerCase().includes('select coach');
+                        });
+                      if (!control || !control.selectedOptions.length) return false;
+                      const selected = control.selectedOptions[0].textContent.trim();
+                      const match = selected.match(/^([A-Z][A-Z0-9_-]*)/i);
+                      return !!match && match[1].toUpperCase() === expectedCoach;
+                    }""",
+                    arg=option.coach,
+                    timeout=3_000,
+                )
+            except (PlaywrightError, PlaywrightTimeoutError):
+                observations.append(
+                    CoachMapObservation(
+                        option.coach,
+                        CoachInspectionState.UNINSPECTED,
+                        None,
+                    )
+                )
+                continue
+            first = page.evaluate(
+                _VISIBLE_SEAT_MAP_DOM_SCRIPT,
+                TRAIN_SEARCH_RESULT_SELECTOR,
+            )
+            second = page.evaluate(
+                _VISIBLE_SEAT_MAP_DOM_SCRIPT,
+                TRAIN_SEARCH_RESULT_SELECTOR,
+            )
+            if not _valid_snapshot(first) or not _valid_snapshot(second):
+                observations.append(
+                    CoachMapObservation(
+                        option.coach,
+                        CoachInspectionState.UNREADABLE,
+                        None,
+                    )
+                )
+                continue
+            expected_coach = option.coach.upper()
+            first_selected = (
+                _coach_from_label(first["selectedCoachLabel"])
+                or _coach_from_label(first["coachLabel"])
+            )
+            second_selected = (
+                _coach_from_label(second["selectedCoachLabel"])
+                or _coach_from_label(second["coachLabel"])
+            )
+            if (
+                first_selected != expected_coach
+                or second_selected != expected_coach
+                or not _seat_map_context_matches(first, second)
+                or first["seatButtons"] != second["seatButtons"]
+            ):
+                observations.append(
+                    CoachMapObservation(
+                        option.coach,
+                        CoachInspectionState.UNREADABLE,
+                        None,
+                    )
+                )
+                continue
+            seat_records = _seat_observations(second, expected_coach)
+            if second["emptyStateVisible"]:
+                if not seat_records:
+                    observations.append(
+                        CoachMapObservation(
+                            option.coach,
+                            CoachInspectionState.GENUINELY_EMPTY,
+                            second,
+                        )
+                    )
+                else:
+                    observations.append(
+                        CoachMapObservation(
+                            option.coach,
+                            CoachInspectionState.UNREADABLE,
+                            None,
+                        )
+                    )
+                continue
+            if (
+                second["floorCount"] > 0
+                and second["seatButtons"]
+                and all(
+                    seat.coach == expected_coach and seat.seat_id is not None
+                    for seat in seat_records
+                )
+            ):
+                observations.append(
+                    CoachMapObservation(
+                        option.coach,
+                        CoachInspectionState.FULLY_INSPECTED,
+                        second,
+                    )
+                )
+            else:
+                observations.append(
+                    CoachMapObservation(
+                        option.coach,
+                        CoachInspectionState.UNREADABLE,
+                        None,
+                    )
+                )
+    finally:
+        try:
+            control.select_option(value=original)
+            page.wait_for_function(
+                """originalValue => {
+                  const control = Array.from(document.querySelectorAll('select'))
+                    .find(element => {
+                      const labels = element.labels
+                        ? Array.from(element.labels).map(item => item.innerText || '')
+                        : [];
+                      return (
+                        element.getAttribute('aria-label') ||
+                        labels[0] ||
+                        element.getAttribute('name') ||
+                        element.id ||
+                        ''
+                      ).toLowerCase().includes('select coach');
+                    });
+                  return !!control && control.value === originalValue;
+                }""",
+                arg=original,
+                timeout=3_000,
+            )
+        except (PlaywrightError, PlaywrightTimeoutError) as error:
+            raise RuntimeError(
+                "Could not restore the original visible coach selection."
+            ) from error
+    return tuple(observations)
+
+
 def inspect_seat_map_page(
     page: Page,
     *,
@@ -759,7 +1193,7 @@ def inspect_seat_map_page(
     requested_class: str | None = None,
     journey_date: str | None = None,
 ) -> SeatMapInspection:
-    """Inspect the currently visible map; never navigates or changes controls."""
+    """Inspect visible maps, changing only the coach selector when needed."""
     url = page.url
     if not _is_exact_official_origin(url):
         return _stopped_inspection(
@@ -878,6 +1312,20 @@ def inspect_seat_map_page(
         )
 
     options = _coach_options(confirmation_snapshot)
+    if not _coach_options_are_reliable(confirmation_snapshot):
+        return _stopped_inspection(
+            booking.url,
+            SeatMapInspectionStatus.INCOMPLETE,
+            "Coach options were missing, duplicated, or unreadable; coach "
+            "coverage cannot be established.",
+            official_site=True,
+            login_status=booking.login_status,
+            eligibility=eligibility,
+            displayed_class_availability=displayed_class_availability,
+        )
+    navigation_observations: tuple[CoachMapObservation, ...] = ()
+    if hasattr(page, "locator"):
+        navigation_observations = inspect_visible_coach_maps(page, options)
     selected_coach = _coach_from_label(
         confirmation_snapshot["selectedCoachLabel"]
     )
@@ -892,22 +1340,97 @@ def inspect_seat_map_page(
         first_seats,
         second_seats,
     )
+    navigation_coaches: set[str] = set()
+    empty_coaches: set[str] = set()
+    unreadable_coaches = {
+        item.coach
+        for item in navigation_observations
+        if item.state is CoachInspectionState.UNREADABLE
+    }
+    navigation_snapshots = tuple(
+        item.snapshot
+        for item in navigation_observations
+        if item.snapshot is not None
+    )
+    if navigation_snapshots:
+        merged_by_id: dict[str, SeatMapSeat] = {
+            seat.seat_id.casefold(): seat
+            for seat in seats
+            if seat.seat_id is not None
+        }
+        unidentified: list[SeatMapSeat] = []
+        navigation_consistent = True
+        for coach_snapshot in navigation_snapshots:
+            snapshot_coach = _coach_from_label(
+                coach_snapshot["selectedCoachLabel"]
+            ) or _coach_from_label(coach_snapshot["coachLabel"])
+            if snapshot_coach:
+                navigation_coaches.add(snapshot_coach)
+                if coach_snapshot["emptyStateVisible"]:
+                    empty_coaches.add(snapshot_coach)
+            snapshot_seats = _seat_observations(coach_snapshot, snapshot_coach)
+            snapshot_seat_ids: set[str] = set()
+            duplicate_seat_ids: set[str] = set()
+            for seat in snapshot_seats:
+                if seat.seat_id is None:
+                    continue
+                seat_key = seat.seat_id.casefold()
+                if seat_key in snapshot_seat_ids:
+                    duplicate_seat_ids.add(seat_key)
+                snapshot_seat_ids.add(seat_key)
+            if duplicate_seat_ids:
+                navigation_consistent = False
+            for seat in snapshot_seats:
+                if seat.seat_id is None:
+                    unidentified.append(seat)
+                    navigation_consistent = False
+                    continue
+                existing = merged_by_id.get(seat.seat_id.casefold())
+                if seat.seat_id.casefold() in duplicate_seat_ids:
+                    merged_by_id[seat.seat_id.casefold()] = _unknown_seat(seat)
+                    continue
+                if existing is not None and (
+                    existing.coach != seat.coach
+                    or existing.status is not seat.status
+                ):
+                    merged_by_id[seat.seat_id.casefold()] = _unknown_seat(seat)
+                    navigation_consistent = False
+                elif existing is None:
+                    merged_by_id[seat.seat_id.casefold()] = seat
+        seats = tuple(merged_by_id.values()) + tuple(unidentified)
+        seat_states_consistent = seat_states_consistent and navigation_consistent
     structure_consistent = _seat_map_context_matches(
         snapshot,
         confirmation_snapshot,
     )
     consistency_verified = seat_states_consistent and structure_consistent
     summaries = _coach_summaries(seats, options)
-    complete = (
-        snapshot["headingVisible"]
-        and snapshot["coachControlVisible"]
-        and snapshot["floorCount"] > 0
-        and bool(snapshot["seatButtons"])
-        and confirmation_snapshot["headingVisible"]
-        and confirmation_snapshot["coachControlVisible"]
-        and confirmation_snapshot["floorCount"] > 0
-        and bool(confirmation_snapshot["seatButtons"])
+    initial_coach = selected_coach or first_selected_coach
+    initial_seats = _seat_observations(confirmation_snapshot, initial_coach)
+    if (
+        initial_coach
+        and confirmation_snapshot["seatButtons"]
+        and all(
+            seat.coach == initial_coach and seat.seat_id is not None
+            for seat in initial_seats
+        )
+    ):
+        navigation_coaches.add(initial_coach)
+    coach_coverage = assess_coach_coverage(
+        options,
+        summaries,
+        navigation_coaches,
+        empty_coaches,
+        unreadable_coaches,
     )
+    structural_issues = (
+        *_snapshot_structure_issues(snapshot, "Initial snapshot"),
+        *_snapshot_structure_issues(
+            confirmation_snapshot,
+            "Confirmation snapshot",
+        ),
+    )
+    complete = not structural_issues
 
     map_train = snapshot["trainName"]
     confirmed_train = confirmation_snapshot["trainName"]
@@ -919,7 +1442,8 @@ def inspect_seat_map_page(
         return _stopped_inspection(
             booking.url,
             SeatMapInspectionStatus.AMBIGUOUS_CONTEXT,
-            "The visible seat map is inside a different train result than requested.",
+            f"The visible seat-map train {map_train!r} does not match the "
+            f"requested result train {selected_train!r}.",
             official_site=True,
             login_status=booking.login_status,
             eligibility=eligibility,
@@ -955,8 +1479,27 @@ def inspect_seat_map_page(
         for value in map_dates
         if isinstance(value, str) and value.strip()
     ]
-    if observable_dates and (
+    page_date = _journey_date_from_page(url, None)
+    page_date_parts = _date_parts(page_date) if page_date else None
+    page_date_has_year = (
+        page_date_parts is not None and page_date_parts[0] is not None
+    )
+    observable_date_parts = [
+        _date_parts(observable_date) for observable_date in observable_dates
+    ]
+    date_context_unverified = (
+        not page_date_has_year
+        and (
+            not observable_date_parts
+            or any(
+                parts is None or parts[0] is None
+                for parts in observable_date_parts
+            )
+        )
+    )
+    if (
         not selected_date
+        or date_context_unverified
         or any(
             not _dates_match(selected_date, observable_date)
             for observable_date in observable_dates
@@ -987,16 +1530,16 @@ def inspect_seat_map_page(
                 selected_date,
                 selected_class,
                 seats,
-                options,
-                summaries,
+                coach_coverage,
             )
         )
     else:
-        observed_coaches = {
-            seat.coach for seat in seats if seat.coach is not None
-        }
-        coach_coverage_complete = bool(options) and all(
-            option.coach in observed_coaches for option in options
+        coach_coverage_complete = bool(coach_coverage) and all(
+            item.state in {
+                CoachInspectionState.FULLY_INSPECTED,
+                CoachInspectionState.GENUINELY_EMPTY,
+            }
+            for item in coach_coverage
         )
         recommendation = None
         recommendation_message = "No recommendation was made."
@@ -1011,16 +1554,17 @@ def inspect_seat_map_page(
     availability_warning = None
     if availability_mismatch:
         availability_warning = (
-            f"Displayed class availability ({displayed_class_availability}) "
+            f"Displayed class-level maximum (coarse indicator, "
+            f"{displayed_class_availability}) "
             f"differs from {observed_available_seat_count} AVAILABLE seats in "
-            "the inspected map. This may reflect a concurrent update or stale/"
-            "inconsistent observation; it does not prove another user is booking."
+            "the inspected map. This is informational and does not override "
+            "individual seat states; concurrent updates may change either count."
         )
     if not complete:
         status = SeatMapInspectionStatus.INCOMPLETE
         message = (
-            "Seat-map indicators were visible, but the structure was incomplete. "
-            "Unknown entries were not counted."
+            "Seat-map structure was incomplete; no recommendation was made. "
+            + " ".join(structural_issues)
         )
     else:
         status = SeatMapInspectionStatus.INSPECTED
@@ -1065,6 +1609,7 @@ def inspect_seat_map_page(
         recommendation=recommendation,
         message=message,
         observed_at=datetime.now(timezone.utc),
+        coach_coverage=coach_coverage,
     )
 
 

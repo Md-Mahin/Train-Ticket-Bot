@@ -147,6 +147,25 @@ class SeatMapEligibilityTests(unittest.TestCase):
 
 
 class FourSeatRecommendationTests(unittest.TestCase):
+    def test_four_adjacent_seats_have_highest_priority(self):
+        result = recommend_four_seats(
+            [
+                seat("A", "A-10"),
+                seat("A", "A-11"),
+                seat("A", "A-12"),
+                seat("A", "A-13"),
+                seat("A", "A-20"),
+            ],
+            TRAIN,
+            JOURNEY_DATE,
+            TRAVEL_CLASS,
+        )
+        self.assertIs(result.status, RecommendationStatus.ADJACENT_SEATS)
+        self.assertEqual(
+            [item.seat_id for item in result.seats],
+            ["A-10", "A-11", "A-12", "A-13"],
+        )
+
     def test_malformed_seat_identifier_is_rejected(self):
         malformed = seat("A", "seat with spaces")
 
@@ -184,9 +203,19 @@ class FourSeatRecommendationTests(unittest.TestCase):
             TRAVEL_CLASS,
         )
 
-        self.assertIs(result.status, RecommendationStatus.SINGLE_COACH)
+        self.assertIs(result.status, RecommendationStatus.ADJACENT_SEATS)
         self.assertEqual(len(result.seats), 4)
         self.assertEqual({selected.coach for selected in result.seats}, {"A"})
+
+    def test_nonadjacent_single_coach_recommendation_is_not_labeled_adjacent(self):
+        result = recommend_four_seats(
+            [seat("A", f"A{number}") for number in (1, 3, 5, 7)],
+            TRAIN,
+            JOURNEY_DATE,
+            TRAVEL_CLASS,
+        )
+
+        self.assertIs(result.status, RecommendationStatus.SINGLE_COACH)
 
     def test_more_than_four_in_one_coach_still_recommends_exactly_four(self):
         result = recommend_four_seats(
@@ -196,7 +225,7 @@ class FourSeatRecommendationTests(unittest.TestCase):
             TRAVEL_CLASS,
         )
 
-        self.assertIs(result.status, RecommendationStatus.SINGLE_COACH)
+        self.assertIs(result.status, RecommendationStatus.ADJACENT_SEATS)
         self.assertEqual(len(result.seats), 4)
         self.assertEqual(
             [selected.seat_id for selected in result.seats],
@@ -432,7 +461,7 @@ class FourSeatRecommendationTests(unittest.TestCase):
             TRAVEL_CLASS,
         )
 
-        self.assertIs(result.status, RecommendationStatus.SINGLE_COACH)
+        self.assertIs(result.status, RecommendationStatus.ADJACENT_SEATS)
 
 
 if __name__ == "__main__":
