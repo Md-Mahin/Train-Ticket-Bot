@@ -1,0 +1,11 @@
+{
+  "from": "Dhaka",
+  "to": "Chattogram",
+  "journey_date": "2099-01-02",
+  "booking_open_date": "2099-01-01",
+  "booking_open_time": "00:00:00",
+  "timezone": "Asia/Dhaka",
+  "train_name": "SELECT TRAIN NAME",
+  "travel_class": "S_CHAIR",
+  "passenger_count": 1
+}

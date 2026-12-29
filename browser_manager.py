@@ -1,7 +1,16 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from threading import Lock
 from typing import Any, Generator
+from urllib.request import urlopen
 from urllib.parse import urlsplit, urlunsplit
 
 from playwright.sync_api import (
@@ -17,11 +26,138 @@ from config import (
     TRAIN_SEARCH_RESULTS_PATH,
     TRAIN_SEARCH_RESULTS_TITLE,
 )
+from app_paths import edge_profile_path
 
 
 CDP_ENDPOINT = "http://127.0.0.1:9222"
 CDP_TIMEOUT_MS = 5_000
+CDP_START_TIMEOUT_SECONDS = 20
 OFFICIAL_RAILWAY_HOST = "eticket.railway.gov.bd"
+DEFAULT_BROWSER_PROFILE = edge_profile_path()
+LEGACY_BROWSER_PROFILE = Path(__file__).with_name("edge_profile")
+DEFAULT_BROWSER_USER_CHOICE_KEY = (
+    r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
+)
+_DEFAULT_BROWSER_CONNECTION_LOCK = Lock()
+
+SUPPORTED_CHROMIUM_BROWSERS = {
+    "chrome.exe": "Google Chrome",
+    "msedge.exe": "Microsoft Edge",
+}
+
+
+@dataclass(frozen=True)
+class DefaultBrowser:
+    name: str
+    executable: Path
+
+
+def default_browser_from_command(command: str, prog_id: str) -> DefaultBrowser:
+    expanded_command = os.path.expandvars(command.strip())
+    match = re.match(r'^\s*"([^\"]+)"|^\s*([^\s]+)', expanded_command)
+    if not match:
+        raise RuntimeError(
+            f"Could not read the Windows default browser command for {prog_id}."
+        )
+
+    executable = Path(match.group(1) or match.group(2))
+    browser_name = SUPPORTED_CHROMIUM_BROWSERS.get(executable.name.casefold())
+    if browser_name is None:
+        detected = executable.name or prog_id
+        raise RuntimeError(
+            f"The Windows default browser ({detected}) is unsupported. "
+            "This workflow requires a Chromium browser with the Chrome "
+            "DevTools Protocol; no fallback browser will be launched."
+        )
+    return DefaultBrowser(browser_name, executable)
+
+
+def detect_default_browser() -> DefaultBrowser:
+    """Read the Windows HTTPS default app and require Chromium CDP support."""
+    try:
+        import winreg
+    except ImportError as error:
+        raise RuntimeError(
+            "Automatic default-browser detection is supported on Windows only."
+        ) from error
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            DEFAULT_BROWSER_USER_CHOICE_KEY,
+        ) as key:
+            prog_id = winreg.QueryValueEx(key, "ProgId")[0]
+        with winreg.OpenKey(
+            winreg.HKEY_CLASSES_ROOT,
+            rf"{prog_id}\shell\open\command",
+        ) as key:
+            command = winreg.QueryValueEx(key, "")[0]
+    except OSError as error:
+        raise RuntimeError(
+            "Could not detect the Windows default browser from its HTTPS "
+            "file association."
+        ) from error
+
+    return default_browser_from_command(command, prog_id)
+
+
+def launch_default_browser(
+    browser: DefaultBrowser,
+    *,
+    profile_path: Path = DEFAULT_BROWSER_PROFILE,
+) -> None:
+    """Launch the detected browser with localhost-only Chromium CDP."""
+    profile_path = prepare_browser_profile(profile_path)
+    subprocess.Popen(
+        [
+            str(browser.executable),
+            "--remote-debugging-address=127.0.0.1",
+            f"--remote-debugging-port={urlsplit(CDP_ENDPOINT).port}",
+            f"--user-data-dir={profile_path}",
+            f"https://{OFFICIAL_RAILWAY_HOST}/",
+        ],
+        close_fds=True,
+    )
+
+
+def prepare_browser_profile(
+    profile_path: Path = DEFAULT_BROWSER_PROFILE,
+    *,
+    legacy_path: Path = LEGACY_BROWSER_PROFILE,
+) -> Path:
+    """Preserve an existing profile and copy the source profile only once."""
+    target = Path(profile_path)
+    legacy = Path(legacy_path)
+    if target.exists():
+        return target
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if legacy.exists() and legacy.resolve() != target.resolve():
+        try:
+            shutil.copytree(legacy, target)
+        except FileExistsError:
+            # Another process created the target. Never merge over it.
+            pass
+    else:
+        target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _cdp_browser_matches_default(browser: DefaultBrowser) -> bool:
+    version_endpoint = f"{CDP_ENDPOINT}/json/version"
+    try:
+        with urlopen(version_endpoint, timeout=2) as response:
+            product = response.read().decode("utf-8")
+        product_name = json.loads(product).get("Browser", "")
+    except (OSError, ValueError, AttributeError):
+        return False
+
+    normalized = product_name.casefold()
+    if browser.name == "Microsoft Edge":
+        return normalized.startswith(("edg/", "microsoft edge/"))
+    if browser.name == "Google Chrome":
+        return normalized.startswith("chrome/")
+    return False
 
 
 class LoginStatus(Enum):
@@ -129,24 +265,82 @@ def is_train_search_results_page(
     )
 
 
-def _connect_to_edge(playwright: Playwright) -> Browser:
+def _connect_to_default_browser(
+    playwright: Playwright,
+    *,
+    launch_if_missing: bool = True,
+) -> Browser:
+    with _DEFAULT_BROWSER_CONNECTION_LOCK:
+        return _connect_to_default_browser_locked(
+            playwright,
+            launch_if_missing=launch_if_missing,
+        )
+
+
+def _connect_to_default_browser_locked(
+    playwright: Playwright,
+    *,
+    launch_if_missing: bool = True,
+) -> Browser:
+    default_browser = detect_default_browser()
     try:
         browser = playwright.chromium.connect_over_cdp(
             CDP_ENDPOINT,
             timeout=CDP_TIMEOUT_MS,
         )
-    except PlaywrightError as error:
+    except PlaywrightError as initial_error:
+        if not launch_if_missing:
+            raise RuntimeError(
+                "The default browser is not running with CDP on port 9222. "
+                "Click START BROWSER first, then retry automation."
+            ) from initial_error
+        try:
+            launch_default_browser(default_browser)
+        except OSError as launch_error:
+            raise RuntimeError(
+                f"Could not launch the detected default browser "
+                f"{default_browser.name}: {launch_error}"
+            ) from launch_error
+
+        deadline = time.monotonic() + CDP_START_TIMEOUT_SECONDS
+        last_error: PlaywrightError = initial_error
+        while time.monotonic() < deadline:
+            try:
+                browser = playwright.chromium.connect_over_cdp(
+                    CDP_ENDPOINT,
+                    timeout=1_000,
+                )
+                break
+            except PlaywrightError as error:
+                last_error = error
+                time.sleep(0.25)
+        else:
+            raise RuntimeError(
+                f"The detected default browser {default_browser.name} was "
+                "launched, but its DevTools connection did not become ready "
+                f"at {CDP_ENDPOINT}."
+            ) from last_error
+
+    if not _cdp_browser_matches_default(default_browser):
         raise RuntimeError(
-            "Microsoft Edge is not available on 127.0.0.1:9222. "
-            "Start it with .\\start_edge.ps1 and try again."
-        ) from error
+            f"The CDP endpoint at {CDP_ENDPOINT} is not the detected "
+            f"Windows default browser ({default_browser.name}). Refusing to "
+            "connect to a different browser. Close the other browser using "
+            "port 9222 and retry."
+        )
 
     if not browser.is_connected():
-        raise RuntimeError("The Edge CDP connection was not established.")
+        raise RuntimeError(
+            f"The {default_browser.name} DevTools connection was not established."
+        )
     if not browser.contexts:
-        raise RuntimeError("Edge is connected, but has no browser context.")
+        raise RuntimeError(
+            f"{default_browser.name} is connected, but has no browser context."
+        )
     if not browser.contexts[0].pages:
-        raise RuntimeError("Edge is connected, but has no open tab.")
+        raise RuntimeError(
+            f"{default_browser.name} is connected, but has no open tab."
+        )
 
     return browser
 
@@ -478,20 +672,43 @@ def inspect_page_login(page: Page) -> LoginInspection:
 
 
 def inspect_edge_login() -> LoginInspection:
-    """Inspect the current Edge tab without interacting with the page."""
+    """Inspect the current default-browser tab without interacting with it."""
     with connected_edge_page() as page:
         return inspect_page_login(page)
 
 
 @contextmanager
-def connected_edge_page() -> Generator[Page, None, None]:
-    """Yield the current Edge tab over CDP without closing the browser."""
+def connected_edge_page(
+    *,
+    launch_if_missing: bool = True,
+) -> Generator[Page, None, None]:
+    """Yield the default browser tab over CDP without closing the browser."""
     with sync_playwright() as playwright:
-        browser = _connect_to_edge(playwright)
+        browser = _connect_to_default_browser(
+            playwright,
+            launch_if_missing=launch_if_missing,
+        )
         yield browser.contexts[0].pages[0]
 
 
+def start_default_browser() -> tuple[str, bool]:
+    """Open the official Railway site, reusing the default browser if ready."""
+    with _DEFAULT_BROWSER_CONNECTION_LOCK:
+        default_browser = detect_default_browser()
+        reused = _cdp_browser_matches_default(default_browser)
+        with sync_playwright() as playwright:
+            browser = _connect_to_default_browser_locked(
+                playwright,
+                launch_if_missing=True,
+            )
+            page = browser.contexts[0].pages[0]
+            official_url = f"https://{OFFICIAL_RAILWAY_HOST}/"
+            if not is_official_railway_page(page.url):
+                page.goto(official_url)
+    return default_browser.name, reused
+
+
 def get_edge_page_info() -> tuple[str, str]:
-    """Connect to the existing Edge session, read one tab, then disconnect."""
+    """Connect to the default browser, read one tab, then disconnect."""
     with connected_edge_page() as page:
         return _safe_url(page.url), page.title()

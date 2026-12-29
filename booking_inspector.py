@@ -1,6 +1,8 @@
 """Read-only inspection of the visible Railway booking and result interface."""
 
 from dataclasses import dataclass
+import re
+import unicodedata
 from typing import Any
 
 from playwright.sync_api import Page
@@ -60,6 +62,26 @@ class BookingInspection:
     search_button_label: str | None
     train_results: tuple[TrainResult, ...]
     message: str
+
+
+def normalize_railway_text(value: str) -> str:
+    """Canonicalize visible Railway labels without fuzzy/substring matching."""
+    decomposed = unicodedata.normalize("NFKD", value).casefold()
+    without_formatting = "".join(
+        character
+        for character in decomposed
+        if not unicodedata.category(character).startswith(("P", "S", "M"))
+    )
+    return " ".join(without_formatting.split())
+
+
+def normalize_train_name(value: str) -> str:
+    """Normalize a train heading and ignore its trailing service number."""
+    normalized = unicodedata.normalize("NFKC", value)
+    without_service_number = re.sub(
+        r"\s*\(\s*\d+\s*\)\s*$", "", normalized
+    )
+    return normalize_railway_text(without_service_number)
 
 
 _VISIBLE_BOOKING_DOM_SCRIPT = r"""resultSelector => {
@@ -139,7 +161,7 @@ _VISIBLE_BOOKING_DOM_SCRIPT = r"""resultSelector => {
   }
 
   const getText = (root, selector) => {
-    const element = root.querySelector(selector);
+    const element = Array.from(root.querySelectorAll(selector)).find(isVisible);
     return element && isVisible(element) ? cleanText(element) || null : null;
   };
   const combine = (first, second) =>
@@ -151,30 +173,24 @@ _VISIBLE_BOOKING_DOM_SCRIPT = r"""resultSelector => {
         .filter(isVisible)
         .map(seatClass => {
           const availability = getText(seatClass, '.all-seats');
-          const countMatch = availability && availability.match(
-            /^(?:available tickets\s*:\s*)?(\d+)$/i
-          );
-          const displayedCount = countMatch ? Number(countMatch[1]) : null;
-          const bookNowControls = displayedCount !== null && displayedCount >= 4
-            ? Array.from(seatClass.querySelectorAll(
-                'button, a, [role="button"]'
-              ))
-                .filter(isVisible)
-                .filter(control => {
-                  const label = (
-                    control.getAttribute('aria-label') ||
-                    control.innerText ||
-                    ''
-                  ).trim().replace(/\s+/g, ' ');
-                  return /^book\s*now$/i.test(label);
-                })
-                .map(control => ({
-                  tag: control.tagName.toLowerCase(),
-                  role: control.getAttribute('role') || '',
-                  disabled: control.disabled === true ||
-                    control.getAttribute('aria-disabled') === 'true',
-                }))
-            : [];
+          const bookNowControls = Array.from(seatClass.querySelectorAll(
+            'button, a, [role="button"]'
+          ))
+            .filter(isVisible)
+            .filter(control => {
+              const label = (
+                control.getAttribute('aria-label') ||
+                control.innerText ||
+                ''
+              ).trim().replace(/\s+/g, ' ');
+              return /^book\s*now$/i.test(label);
+            })
+            .map(control => ({
+              tag: control.tagName.toLowerCase(),
+              role: control.getAttribute('role') || '',
+              disabled: control.disabled === true ||
+                control.getAttribute('aria-disabled') === 'true',
+            }));
           return {
             name: getText(seatClass, '.seat-class-name'),
             fare: getText(seatClass, '.seat-class-fare'),
@@ -184,7 +200,7 @@ _VISIBLE_BOOKING_DOM_SCRIPT = r"""resultSelector => {
         })
         .filter(item => item.name);
       return {
-        name: getText(card, 'h2'),
+        name: getText(card, 'h1, h2, h3, h4, h5, h6, [role="heading"]'),
         departureDatetime: getText(card, '.journey-start .journey-date'),
         departureStation: getText(card, '.journey-start .journey-location'),
         arrivalDatetime: getText(card, '.journey-end .journey-date'),

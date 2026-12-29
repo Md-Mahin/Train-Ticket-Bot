@@ -5,8 +5,11 @@ from pathlib import Path
 from typing import Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app_paths import booking_config_path
 
-DEFAULT_CONFIG_PATH = Path(__file__).with_name("booking_config.json")
+DEFAULT_CONFIG_PATH = booking_config_path()
+LEGACY_CONFIG_PATH = Path(__file__).with_name("booking_config.json")
+CONFIG_TEMPLATE_PATH = Path(__file__).with_name("booking_config.example.json")
 
 
 def dhaka_timezone() -> timezone:
@@ -110,10 +113,10 @@ def validate_booking_config(data: Mapping[str, object]) -> BookingConfig:
             "booking_open_time must use HH:MM:SS or HH:MM."
         ) from error
 
-    passenger_count = data.get("passenger_count")
-    if passenger_count != 4:
+    passenger_count = data.get("passenger_count", 4)
+    if type(passenger_count) is not int or not 1 <= passenger_count <= 4:
         raise BookingConfigError(
-            "passenger_count must be exactly 4."
+            "passenger_count must be an integer from 1 to 4."
         )
 
     if journey_date <= booking_open_date:
@@ -140,14 +143,55 @@ def validate_booking_config(data: Mapping[str, object]) -> BookingConfig:
         timezone=timezone_name,
         train_name=train_name,
         travel_class=travel_class,
-        passenger_count=4,
+        passenger_count=passenger_count,
     )
+
+
+def initialize_default_booking_config(
+    path: str | Path = DEFAULT_CONFIG_PATH,
+    *,
+    legacy_path: str | Path = LEGACY_CONFIG_PATH,
+    template_path: str | Path = CONFIG_TEMPLATE_PATH,
+) -> Path:
+    """Create the per-user config once, preserving every existing file."""
+    config_path = Path(path)
+    if config_path.exists():
+        return config_path
+
+    legacy = Path(legacy_path)
+    template = Path(template_path)
+    source = (
+        legacy
+        if legacy.exists() and legacy.resolve() != config_path.resolve()
+        else template
+    )
+    if not source.is_file():
+        raise BookingConfigError(
+            f"No first-run configuration template was found: {source}"
+        )
+
+    try:
+        contents = source.read_bytes()
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        with config_path.open("xb") as destination:
+            destination.write(contents)
+    except FileExistsError:
+        # Another process initialized it first; its data always wins.
+        pass
+    except OSError as error:
+        raise BookingConfigError(
+            f"Could not initialize the per-user configuration at {config_path}: "
+            f"{error}"
+        ) from error
+    return config_path
 
 
 def load_booking_config(
     path: str | Path = DEFAULT_CONFIG_PATH,
 ) -> BookingConfig:
     config_path = Path(path)
+    if config_path == DEFAULT_CONFIG_PATH:
+        initialize_default_booking_config(config_path)
     try:
         with config_path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)

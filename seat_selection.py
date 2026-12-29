@@ -1,4 +1,4 @@
-"""Pure four-seat recommendations for a future, separately verified seat map."""
+"""Pure configurable seat recommendations for a separately verified map."""
 
 import re
 from collections.abc import Iterable, Mapping
@@ -8,7 +8,7 @@ from enum import Enum
 
 REQUIRED_SEAT_COUNT = 4
 _DISPLAYED_COUNT_PATTERN = re.compile(
-    r"(?:available tickets\s*:\s*)?(\d+)",
+    r"(?:available tickets(?:\s*\(counter\s*\+\s*online\))?\s*:?\s*)?(\d+)",
     re.IGNORECASE,
 )
 _SEAT_ID_PATTERN = re.compile(
@@ -20,6 +20,7 @@ _SEAT_ID_PATTERN = re.compile(
 class SeatMapEligibility(Enum):
     UNKNOWN_AVAILABILITY = "unknown_availability"
     ZERO_AVAILABILITY = "zero_availability"
+    FEWER_THAN_REQUIRED = "fewer_than_four"
     FEWER_THAN_FOUR = "fewer_than_four"
     NO_ENABLED_BOOK_NOW = "no_enabled_book_now"
     READY_FOR_MANUAL_INSPECTION = "ready_for_manual_inspection"
@@ -32,6 +33,60 @@ class SeatStatus(Enum):
     IN_PROGRESS = "in_progress"
     BOOKED = "booked"
     UNKNOWN = "unknown"
+
+
+_SEAT_STATUS_CLASS_LABELS = {
+    "seat-available": "Available",
+    "sleeper-available": "Available",
+    "seat-unavailable": "Unavailable",
+    "sleeper-unavailable": "Unavailable",
+    "seat-selected": "Selected",
+    "sleeper-selected": "Selected",
+    "seat-progress": "In Progress",
+    "seat-in-progress": "In Progress",
+    "sleeper-progress": "In Progress",
+    "seat-booked": "Booked",
+    "sleeper-booked": "Booked",
+}
+
+
+def merge_seat_status_evidence(
+    explicit_status: str | None,
+    class_names: Iterable[str] = (),
+) -> tuple[str | None, bool]:
+    """Merge readable status and exact Railway CSS status classes fail-closed."""
+    status_by_label = {
+        "available": "Available",
+        "unavailable": "Unavailable",
+        "selected": "Selected",
+        "in progress": "In Progress",
+        "booked": "Booked",
+    }
+    observed: set[str] = set()
+    if isinstance(explicit_status, str):
+        normalized = " ".join(
+            explicit_status.replace("_", " ")
+            .replace("-", " ")
+            .casefold()
+            .split()
+        )
+        label = status_by_label.get(normalized)
+        if label is not None:
+            observed.add(label)
+
+    for class_name in class_names:
+        if isinstance(class_name, str):
+            label = _SEAT_STATUS_CLASS_LABELS.get(class_name.strip().casefold())
+            if label is not None:
+                observed.add(label)
+
+    if observed == {"Available", "Selected"}:
+        return "Selected", False
+    if len(observed) > 1:
+        return None, True
+    if observed:
+        return next(iter(observed)), False
+    return explicit_status, False
 
 
 class RecommendationStatus(Enum):
@@ -86,20 +141,24 @@ def parse_displayed_availability_count(
 def assess_seat_map_eligibility(
     displayed_availability: str | None,
     book_now_enabled: bool,
+    passenger_count: int = REQUIRED_SEAT_COUNT,
 ) -> SeatMapEligibility:
-    """Gate manual seat-map review using result-card metadata only.
+    """Gate manual seat-map review against the requested passenger count.
 
     Displayed ticket counts do not establish how many seats are selectable in
     the coach map.
     """
+    if type(passenger_count) is not int or not 1 <= passenger_count <= 4:
+        return SeatMapEligibility.UNKNOWN_AVAILABILITY
+
     count = parse_displayed_availability_count(displayed_availability)
     if count is None:
         return SeatMapEligibility.UNKNOWN_AVAILABILITY
 
     if count == 0:
         return SeatMapEligibility.ZERO_AVAILABILITY
-    if count < REQUIRED_SEAT_COUNT:
-        return SeatMapEligibility.FEWER_THAN_FOUR
+    if count < passenger_count:
+        return SeatMapEligibility.FEWER_THAN_REQUIRED
     if not book_now_enabled:
         return SeatMapEligibility.NO_ENABLED_BOOK_NOW
     return SeatMapEligibility.READY_FOR_MANUAL_INSPECTION
@@ -235,8 +294,9 @@ def recommend_four_seats(
     train: str,
     journey_date: str,
     travel_class: str,
+    passenger_count: int = REQUIRED_SEAT_COUNT,
 ) -> SeatRecommendation:
-    """Recommend exactly four seats from one train/date/class context.
+    """Recommend the requested seat count from one train/date/class context.
 
     This function consumes only supplied seat-map records. It does not connect
     to a browser, infer seats from ticket counts, or select seats on a website.
@@ -253,6 +313,18 @@ def recommend_four_seats(
             (),
             0,
             "Invalid request context; no seats were recommended.",
+        )
+
+    if type(passenger_count) is not int or not 1 <= passenger_count <= 4:
+        return _recommendation(
+            RecommendationStatus.INVALID_SEAT_MAP,
+            train.strip(),
+            journey_date.strip(),
+            travel_class.strip(),
+            (),
+            0,
+            "Requested passenger count must be an integer from 1 to 4; "
+            "no seats were recommended.",
         )
 
     if isinstance(seat_records, (str, bytes)) or not isinstance(
@@ -363,7 +435,7 @@ def recommend_four_seats(
             available_by_coach[coach_key],
             key=lambda seat: (_normalized(seat.seat_id), seat.seat_id),
         )
-        if len(coach_seats) >= REQUIRED_SEAT_COUNT:
+        if len(coach_seats) >= passenger_count:
             by_prefix: dict[str, list[tuple[int, SeatRecord]]] = {}
             for seat in coach_seats:
                 match = re.fullmatch(r"^(.+?)[-_]?(\d+)$", seat.seat_id, re.I)
@@ -374,10 +446,10 @@ def recommend_four_seats(
                     )
             for prefix in sorted(by_prefix):
                 numbered = sorted(by_prefix[prefix], key=lambda item: item[0])
-                for index in range(len(numbered) - REQUIRED_SEAT_COUNT + 1):
-                    group = numbered[index:index + REQUIRED_SEAT_COUNT]
+                for index in range(len(numbered) - passenger_count + 1):
+                    group = numbered[index:index + passenger_count]
                     numbers = [number for number, _ in group]
-                    if numbers == list(range(numbers[0], numbers[0] + REQUIRED_SEAT_COUNT)):
+                    if numbers == list(range(numbers[0], numbers[0] + passenger_count)):
                         recommended = tuple(
                             RecommendedSeat(
                                 coach=coach_names[coach_key],
@@ -392,13 +464,13 @@ def recommend_four_seats(
                             travel_class.strip(),
                             recommended,
                             available_count,
-                            "Four consecutive available seats are available in "
-                            "one coach.",
+                            f"{passenger_count} consecutive available seat(s) "
+                            "are available in one coach.",
                         )
 
             recommended = tuple(
                 RecommendedSeat(coach=coach_names[coach_key], seat_id=seat.seat_id)
-                for seat in coach_seats[:REQUIRED_SEAT_COUNT]
+                for seat in coach_seats[:passenger_count]
             )
             return _recommendation(
                 RecommendationStatus.SINGLE_COACH,
@@ -407,11 +479,11 @@ def recommend_four_seats(
                 travel_class.strip(),
                 recommended,
                 available_count,
-                f"One coach has at least {REQUIRED_SEAT_COUNT} available seats; "
-                "four seats from that coach are preferred.",
+                f"One coach has at least {passenger_count} available seats; "
+                f"{passenger_count} seat(s) from that coach are preferred.",
             )
 
-    if available_count >= REQUIRED_SEAT_COUNT:
+    if available_count >= passenger_count:
         recommended_seats: list[RecommendedSeat] = []
         for coach_key in coach_order:
             coach_seats = sorted(
@@ -425,7 +497,7 @@ def recommend_four_seats(
                         seat_id=seat.seat_id,
                     )
                 )
-                if len(recommended_seats) == REQUIRED_SEAT_COUNT:
+                if len(recommended_seats) == passenger_count:
                     return _recommendation(
                         RecommendationStatus.MULTIPLE_COACHES,
                         train.strip(),
@@ -433,8 +505,9 @@ def recommend_four_seats(
                         travel_class.strip(),
                         tuple(recommended_seats),
                         available_count,
-                        "No single coach has four available seats; four seats "
-                        "across multiple coaches are recommended.",
+                        f"No single coach has {passenger_count} available "
+                        f"seats; {passenger_count} seats across multiple "
+                        "coaches are recommended.",
                     )
 
     return _recommendation(
@@ -445,5 +518,5 @@ def recommend_four_seats(
         (),
         available_count,
         f"Only {available_count} unique seats are available for this exact "
-        f"train, journey date, and class; {REQUIRED_SEAT_COUNT} are required.",
+        f"train, journey date, and class; {passenger_count} are required.",
     )

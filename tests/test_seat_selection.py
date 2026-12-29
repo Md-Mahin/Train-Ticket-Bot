@@ -112,6 +112,12 @@ class SeatMapEligibilityTests(unittest.TestCase):
             parse_displayed_availability_count("Available Tickets: 12"),
             12,
         )
+        self.assertEqual(
+            parse_displayed_availability_count(
+                "Available Tickets (Counter + Online) 164"
+            ),
+            164,
+        )
         self.assertIsNone(parse_displayed_availability_count(None))
         self.assertIsNone(parse_displayed_availability_count("unknown"))
 
@@ -134,10 +140,42 @@ class SeatMapEligibilityTests(unittest.TestCase):
             SeatMapEligibility.READY_FOR_MANUAL_INSPECTION,
         )
 
+    def test_railway_counter_and_online_count_accepts_visible_book_now(self):
+        result = assess_seat_map_eligibility(
+            "Available Tickets (Counter + Online) 164",
+            True,
+        )
+
+        self.assertIs(
+            result,
+            SeatMapEligibility.READY_FOR_MANUAL_INSPECTION,
+        )
+
     def test_four_or_more_without_enabled_book_now_is_not_a_candidate(self):
         result = assess_seat_map_eligibility("Available Tickets: 12", False)
 
         self.assertIs(result, SeatMapEligibility.NO_ENABLED_BOOK_NOW)
+
+    def test_class_eligibility_uses_requested_passenger_count(self):
+        for passenger_count in range(1, 5):
+            with self.subTest(passenger_count=passenger_count):
+                result = assess_seat_map_eligibility(
+                    str(passenger_count),
+                    True,
+                    passenger_count,
+                )
+                self.assertIs(
+                    result,
+                    SeatMapEligibility.READY_FOR_MANUAL_INSPECTION,
+                )
+
+                if passenger_count > 1:
+                    fewer = assess_seat_map_eligibility(
+                        str(passenger_count - 1),
+                        True,
+                        passenger_count,
+                    )
+                    self.assertIs(fewer, SeatMapEligibility.FEWER_THAN_FOUR)
 
     def test_missing_or_unrecognized_availability_stops(self):
         for value in (None, "", "availability unknown"):
@@ -147,6 +185,41 @@ class SeatMapEligibilityTests(unittest.TestCase):
 
 
 class FourSeatRecommendationTests(unittest.TestCase):
+    def test_requested_counts_one_through_four_return_exactly_that_many(self):
+        records = [seat("A", f"A-{number}") for number in range(1, 7)]
+
+        for passenger_count in range(1, 5):
+            with self.subTest(passenger_count=passenger_count):
+                result = recommend_four_seats(
+                    records,
+                    TRAIN,
+                    JOURNEY_DATE,
+                    TRAVEL_CLASS,
+                    passenger_count,
+                )
+                self.assertIs(result.status, RecommendationStatus.ADJACENT_SEATS)
+                self.assertEqual(len(result.seats), passenger_count)
+                self.assertEqual(
+                    [item.seat_id for item in result.seats],
+                    [f"A-{number}" for number in range(1, passenger_count + 1)],
+                )
+
+    def test_requested_count_insufficient_availability_returns_no_seats(self):
+        result = recommend_four_seats(
+            [seat("A", "A-1"), seat("A", "A-2")],
+            TRAIN,
+            JOURNEY_DATE,
+            TRAVEL_CLASS,
+            3,
+        )
+
+        self.assertIs(
+            result.status,
+            RecommendationStatus.INSUFFICIENT_AVAILABILITY,
+        )
+        self.assertEqual(result.seats, ())
+        self.assertIn("3 are required", result.explanation)
+
     def test_four_adjacent_seats_have_highest_priority(self):
         result = recommend_four_seats(
             [

@@ -2,12 +2,17 @@ from dataclasses import dataclass
 from enum import Enum
 import re
 
-from playwright.sync_api import Error as PlaywrightError, Page
+from playwright.sync_api import (
+    Error as PlaywrightError,
+    Page,
+    TimeoutError as PlaywrightTimeoutError,
+)
 
 from seat_selection import (
     RecommendedSeat,
     SeatStatus,
     classify_seat_button_state,
+    merge_seat_status_evidence,
 )
 
 
@@ -21,12 +26,30 @@ class SelectionStatus(Enum):
 
 
 @dataclass(frozen=True)
+class RollbackSeatObservation:
+    seat: RecommendedSeat
+    observed_states: tuple[SeatStatus, ...]
+    stable: bool
+
+
+@dataclass(frozen=True)
 class SeatSelectionResult:
-    """On failure, selected lists bot-owned seats not verified as cleared."""
+    """Report selected, cleared, and unverifiable seats after a failure."""
 
     status: SelectionStatus
     selected: tuple[RecommendedSeat, ...]
     message: str
+    still_selected: tuple[RecommendedSeat, ...] = ()
+    cleared: tuple[RecommendedSeat, ...] = ()
+    unknown: tuple[RecommendedSeat, ...] = ()
+    observations: tuple[RollbackSeatObservation, ...] = ()
+
+
+_SELECTION_CONFIRMATION_TIMEOUT_MS = 3_000
+_SEAT_RELEASE_DIALOG_TEXT = (
+    "Selected seat(s) would be released. "
+    "Are you sure you want to proceed?"
+)
 
 
 _SEAT_STATE_SCRIPT = r"""seatIds => {
@@ -83,6 +106,7 @@ _SEAT_STATE_SCRIPT = r"""seatIds => {
     result.push({
       seatId,
       enabled,
+      classNames: Array.from(element.classList),
       explicitStatus: uniqueStatuses.length === 1
         ? uniqueStatuses[0]
         : null,
@@ -91,6 +115,131 @@ _SEAT_STATE_SCRIPT = r"""seatIds => {
   }
   return result;
 }"""
+
+
+_WAIT_FOR_SELECTED_SEAT_SCRIPT = r"""expectedSeatId => {
+  const isVisible = element => {
+    const style = getComputedStyle(element);
+    return !!element.getClientRects().length &&
+      style.visibility !== 'hidden' && style.display !== 'none';
+  };
+  const wanted = expectedSeatId.toUpperCase().replace(/\s+/g, '');
+  const matches = Array.from(document.querySelectorAll(
+    'button, [role="button"]'
+  )).filter(element => {
+    if (!isVisible(element)) return false;
+    const label = [
+      element.getAttribute('aria-label') || '',
+      element.getAttribute('title') || '',
+      element.innerText || element.textContent || '',
+    ].join(' ').trim().replace(/\s+/g, ' ');
+    const match = label.match(/([A-Z][A-Z0-9_-]*-\d+)/i);
+    return match && match[1].toUpperCase() === wanted;
+  });
+  if (matches.length !== 1) return false;
+  const element = matches[0];
+  const classes = new Set(Array.from(element.classList).map(name =>
+    name.toLowerCase()
+  ));
+  const label = [
+    element.getAttribute('aria-label') || '',
+    element.getAttribute('title') || '',
+    element.innerText || element.textContent || '',
+  ].join(' ').replace(/\s+/g, ' ');
+  const selected = classes.has('seat-selected') ||
+    classes.has('sleeper-selected') ||
+    element.getAttribute('aria-pressed') === 'true' ||
+    element.getAttribute('aria-selected') === 'true' ||
+    /\bselected\b/i.test(label);
+  const ariaContradiction =
+    (element.getAttribute('aria-pressed') === 'false' ||
+     element.getAttribute('aria-selected') === 'false') && selected;
+  const incompatibleClass = [
+    'seat-booked', 'sleeper-booked',
+    'seat-progress', 'seat-in-progress', 'sleeper-progress',
+    'seat-unavailable', 'sleeper-unavailable',
+  ].some(name => classes.has(name));
+  const incompatibleLabel =
+    /\b(booked|unavailable|in\s+progress)\b/i.test(label);
+  return selected && !ariaContradiction &&
+    !incompatibleClass && !incompatibleLabel;
+}"""
+
+
+def _wait_for_selected_seat(page: Page, seat_id: str) -> bool:
+    try:
+        page.wait_for_function(
+            _WAIT_FOR_SELECTED_SEAT_SCRIPT,
+            arg=seat_id,
+            timeout=_SELECTION_CONFIRMATION_TIMEOUT_MS,
+        )
+    except PlaywrightTimeoutError:
+        return False
+    return True
+
+
+def _handle_seat_release_confirmation(page: Page) -> bool:
+    """Accept only Railway's exact selected-seat release confirmation."""
+    expected_text = " ".join(_SEAT_RELEASE_DIALOG_TEXT.split())
+    selectors = (
+        '[role="dialog"]:visible, [aria-modal="true"]:visible',
+        '.modal:visible, .swal2-popup:visible',
+    )
+
+    def exact_dialogs():
+        for selector in selectors:
+            dialogs = page.locator(selector)
+            matches = []
+            for index in range(dialogs.count()):
+                dialog = dialogs.nth(index)
+                if (
+                    dialog.is_visible()
+                    and expected_text in " ".join(dialog.inner_text().split())
+                ):
+                    matches.append(dialog)
+            if matches:
+                return matches
+        return []
+
+    handled = False
+    for attempt in range(4):
+        matching_dialogs = exact_dialogs()
+        if not matching_dialogs:
+            return handled
+        if attempt == 3:
+            raise RuntimeError(
+                "The exact seat-release dialog appeared more than three times."
+            )
+        if len(matching_dialogs) != 1:
+            raise RuntimeError(
+                "The exact seat-release confirmation dialog was ambiguous."
+            )
+
+        dialog = matching_dialogs[0]
+        okay_buttons = dialog.get_by_role("button", name="OKAY", exact=True)
+        if okay_buttons.count() != 1 or not okay_buttons.first.is_visible():
+            raise RuntimeError(
+                "The exact seat-release dialog did not expose one visible OKAY button."
+            )
+        okay_buttons.first.click()
+        dialog.wait_for(state="hidden", timeout=5_000)
+        page.wait_for_load_state("domcontentloaded", timeout=10_000)
+        page.wait_for_timeout(250)
+        handled = True
+    return handled
+
+
+def _describe_observed_seat_state(
+    state: dict[str, object] | None,
+) -> str:
+    if state is None:
+        return "UNKNOWN (no unique visible seat button)"
+    status = _observed_seat_status(state).name
+    return (
+        f"{status} (enabled={state.get('enabled')!r}, "
+        f"conflict={state.get('conflict')!r}, "
+        f"classes={state.get('classNames', [])!r})"
+    )
 
 
 def _read_candidate_states(
@@ -107,17 +256,36 @@ def _read_candidate_states(
             continue
         seat_id = item["seatId"].strip().upper()
         found.setdefault(seat_id, []).append(item)
-    return {
-        seat_id: items[0]
-        if len(items) == 1
-        else {
-            "seatId": seat_id,
-            "enabled": None,
-            "explicitStatus": None,
-            "conflict": True,
-        }
-        for seat_id, items in found.items()
-    }
+    states: dict[str, dict[str, object]] = {}
+    for seat_id, items in found.items():
+        if len(items) != 1:
+            states[seat_id] = {
+                "seatId": seat_id,
+                "enabled": None,
+                "explicitStatus": None,
+                "conflict": True,
+            }
+            continue
+        state = dict(items[0])
+        class_names = state.get("classNames", [])
+        if not isinstance(class_names, list) or any(
+            not isinstance(class_name, str) for class_name in class_names
+        ):
+            state["explicitStatus"] = None
+            state["conflict"] = True
+        else:
+            status, status_conflict = merge_seat_status_evidence(
+                state.get("explicitStatus")
+                if isinstance(state.get("explicitStatus"), str)
+                else None,
+                class_names,
+            )
+            state["explicitStatus"] = status
+            state["conflict"] = (
+                state.get("conflict") is True or status_conflict
+            )
+        states[seat_id] = state
+    return states
 
 
 def _is_available_state(state: dict[str, object] | None) -> bool:
@@ -151,13 +319,31 @@ def _is_selected_state(state: dict[str, object] | None) -> bool:
     )
 
 
-def _might_be_selected(state: dict[str, object] | None) -> bool:
-    status = state.get("explicitStatus") if state is not None else None
-    return (
-        state is None
-        or state.get("conflict") is True
-        or not isinstance(status, str)
-        or status not in {"Available", "Unavailable", "In Progress", "Booked"}
+def _observed_seat_status(
+    state: dict[str, object] | None,
+) -> SeatStatus:
+    if state is None:
+        return SeatStatus.UNKNOWN
+    explicit_status = state.get("explicitStatus")
+    if not isinstance(explicit_status, str):
+        return SeatStatus.UNKNOWN
+    return {
+        "selected": SeatStatus.SELECTED,
+        "available": SeatStatus.AVAILABLE,
+        "booked": SeatStatus.BOOKED,
+        "in progress": SeatStatus.IN_PROGRESS,
+        "unavailable": SeatStatus.UNAVAILABLE,
+    }.get(explicit_status.casefold(), SeatStatus.UNKNOWN)
+
+
+def _wait_for_fresh_dom_observation(page: Page) -> None:
+    """Wait until a fresh browser render frame can be observed."""
+    page.wait_for_function(
+        """() => new Promise(resolve => {
+          requestAnimationFrame(() => resolve(true));
+        })""",
+        arg=None,
+        timeout=1_000,
     )
 
 
@@ -309,58 +495,152 @@ def _rollback_owned_seats(
     return tuple(remaining), tuple(issues)
 
 
+def _inspect_attempted_seats(
+    page: Page,
+    attempted_seats: list[RecommendedSeat],
+) -> tuple[
+    tuple[RecommendedSeat, ...],
+    tuple[RecommendedSeat, ...],
+    tuple[RecommendedSeat, ...],
+    tuple[RollbackSeatObservation, ...],
+]:
+    still_selected: list[RecommendedSeat] = []
+    cleared: list[RecommendedSeat] = []
+    unknown: list[RecommendedSeat] = []
+    observations: list[RollbackSeatObservation] = []
+
+    for candidate in attempted_seats:
+        observed_states: list[SeatStatus] = []
+        try:
+            if not _select_coach(page, candidate.coach):
+                unknown.append(candidate)
+                observations.append(
+                    RollbackSeatObservation(
+                        candidate,
+                        (SeatStatus.UNKNOWN,),
+                        False,
+                    )
+                )
+                continue
+            _wait_for_fresh_dom_observation(page)
+            first_state = _read_candidate_states(page, (candidate,)).get(
+                candidate.seat_id.upper()
+            )
+            observed_states.append(_observed_seat_status(first_state))
+            page.wait_for_timeout(100)
+            _wait_for_fresh_dom_observation(page)
+            second_state = _read_candidate_states(page, (candidate,)).get(
+                candidate.seat_id.upper()
+            )
+            observed_states.append(_observed_seat_status(second_state))
+        except (PlaywrightError, RuntimeError):
+            unknown.append(candidate)
+            if not observed_states:
+                observed_states.append(SeatStatus.UNKNOWN)
+            else:
+                observed_states.append(SeatStatus.UNKNOWN)
+            observations.append(
+                RollbackSeatObservation(
+                    candidate,
+                    tuple(observed_states),
+                    False,
+                )
+            )
+            continue
+
+        stable = first_state == second_state
+        observations.append(
+            RollbackSeatObservation(
+                candidate,
+                tuple(observed_states),
+                stable,
+            )
+        )
+        if not stable:
+            unknown.append(candidate)
+        elif _is_selected_state(second_state):
+            still_selected.append(candidate)
+        elif _is_available_state(second_state):
+            cleared.append(candidate)
+        else:
+            unknown.append(candidate)
+
+    return (
+        tuple(still_selected),
+        tuple(cleared),
+        tuple(unknown),
+        tuple(observations),
+    )
+
+
 def _failed_selection_result(
     page: Page,
     status: SelectionStatus,
     selected_by_app: list[RecommendedSeat],
+    attempted_seats: list[RecommendedSeat],
     message: str,
-    *,
-    uncertain_candidate: RecommendedSeat | None = None,
 ) -> SeatSelectionResult:
-    remaining, rollback_issues = _rollback_owned_seats(page, selected_by_app)
+    _, rollback_issues = _rollback_owned_seats(page, selected_by_app)
+    still_selected, cleared, unknown, observations = (
+        _inspect_attempted_seats(page, attempted_seats)
+    )
     result_status = status
-    if remaining or uncertain_candidate is not None:
+    if still_selected or unknown:
         result_status = SelectionStatus.PARTIAL_SELECTION
 
-    if remaining:
-        labels = ", ".join(
-            seat.seat_id for seat in remaining
-        )
-        message += (
-            f" Partial selection remains or cannot be verified for: {labels}. "
-            "Stop and inspect the visible seat map manually."
-        )
-        if rollback_issues:
-            message += " " + " ".join(rollback_issues)
-    elif selected_by_app:
-        message += (
-            " Previously confirmed seats selected by this bot were verified "
-            "AVAILABLE after rollback."
-        )
+    observation_by_seat = {
+        observation.seat.seat_id.upper(): observation
+        for observation in observations
+    }
+    for label, seats in (
+        ("Confirmed STILL_SELECTED", still_selected),
+        ("Confirmed CLEARED", cleared),
+    ):
+        if seats:
+            labels = ", ".join(seat.seat_id for seat in seats)
+            message += f" {label} after rollback: {labels}."
+    if unknown:
+        labels = []
+        for seat in unknown:
+            observation = observation_by_seat.get(seat.seat_id.upper())
+            states = (
+                " -> ".join(
+                    state.name for state in observation.observed_states
+                )
+                if observation is not None and observation.observed_states
+                else SeatStatus.UNKNOWN.name
+            )
+            labels.append(f"{seat.seat_id} [{states}]")
+        message += f" UNKNOWN after rollback: {', '.join(labels)}."
+    if still_selected or unknown:
+        message += " Stop and inspect the visible seat map manually."
+    if rollback_issues:
+        message += " " + " ".join(rollback_issues)
 
-    if uncertain_candidate is not None:
-        message += (
-            f" Click outcome for {uncertain_candidate.seat_id} is uncertain; "
-            "it was not toggled "
-            "because bot ownership could not be confirmed."
-        )
-
-    return SeatSelectionResult(result_status, remaining, message)
+    return SeatSelectionResult(
+        result_status,
+        still_selected,
+        message,
+        still_selected,
+        cleared,
+        unknown,
+        observations,
+    )
 
 
 def select_recommended_seats(
     page: Page,
     candidates: tuple[RecommendedSeat, ...],
 ) -> SeatSelectionResult:
-    if len(candidates) != 4:
+    if not 1 <= len(candidates) <= 4:
         return SeatSelectionResult(
             SelectionStatus.CONTEXT_INVALID,
             (),
-            "Exactly four candidate seats are required before selection.",
+            "Candidate count must be from one to four seats.",
         )
 
     expected = [seat.seat_id.upper() for seat in candidates]
-    if len(set(expected)) != 4:
+    if len(set(expected)) != len(expected):
         return SeatSelectionResult(
             SelectionStatus.CONTEXT_INVALID,
             (),
@@ -404,6 +684,7 @@ def select_recommended_seats(
             )
 
     selected_by_app: list[RecommendedSeat] = []
+    attempted_seats: list[RecommendedSeat] = []
     for candidate in candidates:
         seat_id = candidate.seat_id.upper()
         if not _select_coach(page, candidate.coach):
@@ -411,6 +692,7 @@ def select_recommended_seats(
                 page,
                 SelectionStatus.CONTEXT_INVALID,
                 selected_by_app,
+                attempted_seats,
                 f"Could not verify visible coach {candidate.coach}; "
                 "selection stopped.",
             )
@@ -424,6 +706,7 @@ def select_recommended_seats(
                 page,
                 SelectionStatus.VERIFICATION_FAILED,
                 selected_by_app,
+                attempted_seats,
                 f"Could not recheck {seat_id}: {error}",
             )
         if not _is_available_state(current_state):
@@ -431,6 +714,7 @@ def select_recommended_seats(
                 page,
                 SelectionStatus.SEAT_CHANGED,
                 selected_by_app,
+                attempted_seats,
                 f"Seat {seat_id} changed before click.",
             )
 
@@ -441,6 +725,7 @@ def select_recommended_seats(
                     page,
                     SelectionStatus.CLICK_FAILED,
                     selected_by_app,
+                    attempted_seats,
                     f"Seat button for {seat_id} was missing "
                     "or ambiguous.",
                 )
@@ -450,6 +735,7 @@ def select_recommended_seats(
                     page,
                     SelectionStatus.SEAT_CHANGED,
                     selected_by_app,
+                    attempted_seats,
                     f"Seat {seat_id} became unavailable "
                     "before click.",
                 )
@@ -458,31 +744,40 @@ def select_recommended_seats(
                 page,
                 SelectionStatus.CLICK_FAILED,
                 selected_by_app,
+                attempted_seats,
                 f"Could not verify the visible button for "
                 f"{seat_id}: {error}",
             )
 
+        attempted_seats.append(candidate)
         try:
             button.click()
         except PlaywrightError as error:
-            try:
-                state_after_error = _read_candidate_states(
-                    page,
-                    (candidate,),
-                ).get(seat_id)
-            except (PlaywrightError, RuntimeError):
-                state_after_error = None
             return _failed_selection_result(
                 page,
                 SelectionStatus.CLICK_FAILED,
                 selected_by_app,
+                attempted_seats,
                 f"Could not click {seat_id}: {error}",
-                uncertain_candidate=(
-                    candidate
-                    if _might_be_selected(state_after_error)
-                    else None
-                ),
             )
+
+        try:
+            _handle_seat_release_confirmation(page)
+        except (PlaywrightError, RuntimeError) as error:
+            return _failed_selection_result(
+                page,
+                SelectionStatus.VERIFICATION_FAILED,
+                selected_by_app,
+                attempted_seats,
+                f"Could not safely handle the seat-release confirmation "
+                f"after selecting {seat_id}: {error}",
+            )
+
+        wait_error = ""
+        try:
+            _wait_for_selected_seat(page, seat_id)
+        except PlaywrightError as error:
+            wait_error = str(error)
 
         try:
             confirmed = _read_candidate_states(
@@ -494,20 +789,25 @@ def select_recommended_seats(
                 page,
                 SelectionStatus.VERIFICATION_FAILED,
                 selected_by_app,
+                attempted_seats,
                 f"Could not verify {seat_id} after click: "
                 f"{error}",
-                uncertain_candidate=candidate,
             )
         if not _is_selected_state(confirmed):
+            observed = _describe_observed_seat_state(confirmed)
+            detail = (
+                f"Visible UI did not confirm {seat_id} as SELECTED after "
+                f"waiting {_SELECTION_CONFIRMATION_TIMEOUT_MS} ms; "
+                f"observed {observed}."
+            )
+            if wait_error:
+                detail += f" Wait diagnostic: {wait_error}"
             return _failed_selection_result(
                 page,
                 SelectionStatus.VERIFICATION_FAILED,
                 selected_by_app,
-                f"Visible UI did not confirm {seat_id} "
-                "as SELECTED.",
-                uncertain_candidate=(
-                    candidate if _might_be_selected(confirmed) else None
-                ),
+                attempted_seats,
+                detail,
             )
         selected_by_app.append(candidate)
 
@@ -530,11 +830,12 @@ def select_recommended_seats(
             page,
             SelectionStatus.VERIFICATION_FAILED,
             selected_by_app,
-            "Exactly four selected seats could not be confirmed.",
+            attempted_seats,
+            f"Exactly {len(candidates)} selected seats could not be confirmed.",
         )
 
     return SeatSelectionResult(
         SelectionStatus.SUCCESS,
         tuple(selected_by_app),
-        "Exactly four intended seats are visibly SELECTED.",
+        f"Exactly {len(candidates)} intended seat(s) are visibly SELECTED.",
     )

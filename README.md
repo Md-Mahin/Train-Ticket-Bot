@@ -7,7 +7,7 @@ It never completes payment or final booking.
 
 ## Features
 
-- Connects to an existing Microsoft Edge CDP session on localhost port 9222.
+- Detects and connects to the Windows HTTPS default browser over localhost CDP on port 9222.
 - Verifies the exact official HTTPS Railway origin.
 - Inspects the visible homepage, login/workflow, train results, and seat map.
 - Requires a manually selected exact train and travel class.
@@ -19,15 +19,14 @@ It never completes payment or final booking.
 - Searches the normal visible search form and matches only one exact train.
 - Supports adjacent seats, one-coach seats, and cross-coach seats.
 - Can click only the verified intended seat buttons and verify selected state.
-- Never logs in automatically, solves CAPTCHA, clicks BOOK NOW, reserves, enters OTP, or pays.
+- Never logs in automatically, solves CAPTCHA, submits final confirmation, enters OTP, or pays.
 
 ## System Requirements
 
 - Windows
-- Microsoft Edge
+- Google Chrome or Microsoft Edge as the Windows default browser
 - Python 3.14 or compatible
 - Playwright for Python
-- A browser profile in `edge_profile/`
 
 ## Setup
 
@@ -37,24 +36,38 @@ From PowerShell in the project directory:
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\venv\Scripts\python.exe -m pip install -U pip
 .\venv\Scripts\python.exe -m pip install playwright
-.\venv\Scripts\python.exe -m playwright install msedge
 ```
 
-The project virtual environment is expected at `.\venv\`.
+The project virtual environment is expected at `.\venv\`. The workflow uses
+the detected default Chrome or Edge installation and does not need a separate
+Playwright browser download.
 
-## Start Edge
+Writable settings are stored in `%APPDATA%\TrainTicketBot\booking_config.json`.
+The persistent browser profile is stored in
+`%LOCALAPPDATA%\TrainTicketBot\edge_profile`. On first run, an existing source
+`booking_config.json` or `edge_profile` is copied only if its corresponding
+per-user destination does not exist; source data is left in place. An existing
+per-user config or profile always takes precedence. If no source config exists,
+the neutral `booking_config.example.json` is copied once as a starting point.
+The CLI `--config` option continues to use the path supplied by the user.
+
+## Start the default browser
 
 ```powershell
 .\start_edge.ps1
 ```
 
-This starts Edge with the project profile and localhost-only CDP at
-`http://127.0.0.1:9222`. Complete login and CAPTCHA manually in Edge. Keep Edge
-open and leave the website at the page you want to inspect.
+This starts the detected default browser with a project profile and
+localhost-only CDP at `http://127.0.0.1:9222`. Complete login and CAPTCHA
+manually. Keep the browser open and leave the website at the page you want to
+inspect. Google Chrome and Microsoft Edge are supported; other default browsers
+produce a clear unsupported-browser error.
 
 ## Run the Application
 
-Configure `booking_config.json` with your exact requirements:
+Configure `%APPDATA%\TrainTicketBot\booking_config.json` with your exact
+requirements. The `booking_config.example.json` file is a neutral first-run
+template:
 
 ```json
 {
@@ -85,9 +98,9 @@ Use another configuration file:
 The application validates the configuration, displays it, and waits for an
 explicit `y` confirmation before waiting for the configured Bangladesh local
 opening time. This is the command that can perform the configured visible
-search and attempt seat selection. If the booking page requires `BOOK NOW` to
-open its seat map, it pauses for you to open the map manually; it never clicks
-`BOOK NOW`.
+search and attempt seat selection. If the seat map is closed, the workflow
+re-verifies the exact train and class, then clicks that class's visible
+`BOOK NOW` control to open the seat panel.
 Before each seat click, the workflow rechecks that seat's visible state and
 requires it to be enabled and reliably classified as `AVAILABLE`. It verifies
 the visible `SELECTED` state after each click. On failure, it attempts rollback
@@ -95,7 +108,7 @@ only for seats whose selection by this assistant was confirmed; if rollback
 cannot be verified safely, it stops and reports the possible partial selection
 for manual inspection.
 
-Check the Edge connection:
+Check the default-browser connection:
 
 ```powershell
 .\venv\Scripts\python.exe .\main.py --check-connection
@@ -114,7 +127,7 @@ Inspect the currently visible train results:
 .\venv\Scripts\python.exe .\main.py --inspect-results
 ```
 
-Inspect a seat map after manually opening it in Edge:
+Inspect a seat map after manually opening it in the default browser:
 
 ```powershell
 .\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S
@@ -130,20 +143,20 @@ closed.
 For multiple visible trains, supply the exact full heading:
 
 ```powershell
-.\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S --train "PARJOTAK EXPRESS (816)"
+.\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S --train "PARJOTAK EXPRESS"
 ```
 
 Optionally cross-check the journey date:
 
 ```powershell
-.\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S --train "PARJOTAK EXPRESS (816)" --journey-date "04-Jan-2027"
+.\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S --train "PARJOTAK EXPRESS" --journey-date "04-Jan-2027"
 ```
 
 Inspect the current booking results and (when `--class` is supplied) the
 visible seat map:
 
 ```powershell
-.\venv\Scripts\python.exe .\main.py --full --class AC_S --train "PARJOTAK EXPRESS (816)"
+.\venv\Scripts\python.exe .\main.py --full --class AC_S --train "PARJOTAK EXPRESS"
 ```
 
 `--full` only inspects; it may change and restore the visible coach selector,
@@ -194,21 +207,23 @@ claims a cause.
 
 ## Manual Booking Workflow
 
-1. Start Edge with `start_edge.ps1`.
+1. Start the default browser with `start_edge.ps1`.
 2. Log in and solve CAPTCHA manually.
 3. Confirm `booking_config.json` before running `--run`.
-4. Keep Edge open at the official Railway homepage or search form.
+4. Keep the default browser open at the official Railway homepage or search form.
 5. The application waits locally without refreshing or repeatedly polling.
 6. At the configured time, it uses the normal visible search form.
 7. It matches the exact configured train, route, journey date, and class.
-8. It requires the manually opened seat map; it does not click BOOK NOW.
+8. It opens the exact train and class seat panel through that result's visible
+   `BOOK NOW` control when the panel is closed.
 9. It selects only the verified intended four seat buttons.
 10. It stops and asks you to complete OTP, payment, and final confirmation manually.
 
 ## Safety Limitations
 
-The application does not click `BOOK NOW`, submit final forms, reserve tickets,
-enter OTP, make payments, or complete final confirmation. It may use the normal
+The scheduled workflow may click the exact matched class's visible `BOOK NOW`
+control to open its seat panel. The application does not submit final forms,
+reserve tickets, enter OTP, make payments, or complete final confirmation. It may use the normal
 visible search form and coach selector and may click only four already verified
 seat-number buttons. Authentication cookies, tokens, and credentials are never
 printed or stored by this application.

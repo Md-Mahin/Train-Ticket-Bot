@@ -31,3 +31,12 @@ logs/
 # OS files
 .DS_Store
 Thumbs.db
+
+
+venv/
+__pycache__/
+*.pyc
+edge_profile/
+browser_profile/
+.env
+*.log

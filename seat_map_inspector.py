@@ -13,7 +13,11 @@ from playwright.sync_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
-from booking_inspector import BookingInspection, inspect_booking_page
+from booking_inspector import (
+    BookingInspection,
+    inspect_booking_page,
+    normalize_train_name,
+)
 from browser_manager import (
     LoginStatus,
     connected_edge_page,
@@ -28,6 +32,7 @@ from seat_selection import (
     SeatStatus,
     assess_seat_map_eligibility,
     classify_seat_button_state,
+    merge_seat_status_evidence,
     parse_displayed_availability_count,
     recommend_four_seats,
 )
@@ -135,6 +140,7 @@ class CoachMapObservation:
     coach: str
     state: CoachInspectionState
     snapshot: dict[str, Any] | None
+    reason: str = ""
 
 
 _VISIBLE_SEAT_MAP_DOM_SCRIPT = r"""resultSelector => {
@@ -313,6 +319,7 @@ _VISIBLE_SEAT_MAP_DOM_SCRIPT = r"""resultSelector => {
         seatId,
         coach: idMatch ? idMatch[1] : null,
         enabled,
+        classNames: Array.from(element.classList),
         explicitStatus: statuses.length === 1 ? statuses[0] : null,
         conflictingState: conflictingState || statuses.length > 1,
       });
@@ -466,6 +473,16 @@ def _valid_snapshot(snapshot: Any) -> bool:
                 seat.get("explicitStatus") is not None
                 and not isinstance(seat.get("explicitStatus"), str)
             )
+            or (
+                "classNames" in seat
+                and (
+                    not isinstance(seat.get("classNames"), list)
+                    or any(
+                        not isinstance(class_name, str)
+                        for class_name in seat["classNames"]
+                    )
+                )
+            )
             or not isinstance(seat.get("conflictingState"), bool)
         ):
             return False
@@ -584,12 +601,16 @@ def _eligible_result_class(
     booking: BookingInspection,
     requested_train: str | None,
     requested_class: str,
+    *,
+    book_now_clicked: bool = False,
+    passenger_count: int = 4,
 ) -> tuple[str, str, SeatMapEligibility, int | None] | None:
     matches = [
         (train, seat_class)
         for train in booking.train_results
         if requested_train is None
-        or train.name.strip().casefold() == requested_train.strip().casefold()
+        or normalize_train_name(train.name)
+        == normalize_train_name(requested_train)
         for seat_class in train.classes
         if seat_class.name.strip().casefold() == requested_class.strip().casefold()
     ]
@@ -597,12 +618,13 @@ def _eligible_result_class(
         return None
 
     train, seat_class = matches[0]
-    enabled_book_now = any(
+    enabled_book_now = book_now_clicked or any(
         not control.disabled for control in seat_class.book_now_controls
     )
     eligibility = assess_seat_map_eligibility(
         seat_class.availability,
         enabled_book_now,
+        passenger_count,
     )
     return (
         train.name,
@@ -677,10 +699,29 @@ def _seat_observations(
             enabled = None
         else:
             enabled = raw_seat["enabled"]
-            status = classify_seat_button_state(
-                enabled,
+            class_names = raw_seat.get("classNames", [])
+            explicit_status, status_conflict = merge_seat_status_evidence(
                 raw_seat["explicitStatus"],
+                class_names,
             )
+            if status_conflict:
+                status = SeatStatus.UNKNOWN
+            elif (
+                explicit_status == "Selected"
+                and any(
+                    class_name.casefold() in {
+                        "seat-selected",
+                        "sleeper-selected",
+                    }
+                    for class_name in class_names
+                )
+            ):
+                status = SeatStatus.SELECTED
+            else:
+                status = classify_seat_button_state(
+                    enabled,
+                    explicit_status,
+                )
         seats.append(
             SeatMapSeat(
                 coach=coach.upper() if coach else None,
@@ -817,6 +858,7 @@ def assess_coach_coverage(
     fully_observed_coaches: set[str] | None = None,
     explicitly_empty_coaches: set[str] | None = None,
     unreadable_coaches: set[str] | None = None,
+    inspection_reasons: dict[str, str] | None = None,
 ) -> tuple[CoachCoverage, ...]:
     observed = {
         coach.upper()
@@ -829,6 +871,10 @@ def assess_coach_coverage(
     unreadable = {
         coach.upper()
         for coach in (unreadable_coaches or set())
+    }
+    reasons = {
+        coach.upper(): reason
+        for coach, reason in (inspection_reasons or {}).items()
     }
     summary_by_coach = {
         summary.coach.upper(): summary
@@ -843,7 +889,10 @@ def assess_coach_coverage(
                 CoachCoverage(
                     coach,
                     CoachInspectionState.UNREADABLE,
-                    "The coach was selected, but its seat map could not be read reliably.",
+                    reasons.get(
+                        coach,
+                        "The coach was selected, but its seat map could not be read reliably.",
+                    ),
                 )
             )
             continue
@@ -852,7 +901,10 @@ def assess_coach_coverage(
                 CoachCoverage(
                     coach,
                     CoachInspectionState.UNINSPECTED,
-                    "The coach was listed but its seat DOM was not explicitly inspected.",
+                    reasons.get(
+                        coach,
+                        "The coach was listed but its seat DOM was not explicitly inspected.",
+                    ),
                 )
             )
             continue
@@ -947,6 +999,7 @@ def _recommendation_for_inspection(
     travel_class: str,
     seats: tuple[SeatMapSeat, ...],
     coverage: tuple[CoachCoverage, ...],
+    passenger_count: int = 4,
 ) -> tuple[bool, SeatRecommendation | None, str]:
     records = [
         SeatRecord(
@@ -972,14 +1025,27 @@ def _recommendation_for_inspection(
         return (
             coach_coverage_complete,
             None,
-            "Journey date was not verified; no four-seat recommendation was made.",
+            "Journey date was not verified; no seat recommendation was made.",
         )
     if not coach_coverage_complete:
+        failed_coaches = tuple(
+            f"{item.coach} ({item.state.value}): {item.reason}"
+            for item in coverage
+            if item.state not in {
+                CoachInspectionState.FULLY_INSPECTED,
+                CoachInspectionState.GENUINELY_EMPTY,
+            }
+        )
+        details = (
+            " Failed coach coverage: " + "; ".join(failed_coaches) + "."
+            if failed_coaches
+            else ""
+        )
         return (
             False,
             None,
-            "Some coaches were not inspected reliably. No four-seat "
-            "recommendation was made.",
+            "Some coaches were not inspected reliably. No seat "
+            f"recommendation was made.{details}",
         )
 
     recommendation = recommend_four_seats(
@@ -987,6 +1053,7 @@ def _recommendation_for_inspection(
         train_name,
         journey_date,
         travel_class,
+        passenger_count,
     )
     if recommendation.status is RecommendationStatus.INVALID_SEAT_MAP:
         return (
@@ -1071,6 +1138,88 @@ def inspect_visible_coach_maps(
                         option.coach,
                         CoachInspectionState.UNINSPECTED,
                         None,
+                        "The selector did not confirm this coach before the timeout.",
+                    )
+                )
+                continue
+            try:
+                page.wait_for_function(
+                    r"""expectedCoach => {
+                      const visible = element => {
+                        const style = getComputedStyle(element);
+                        return !!element.getClientRects().length &&
+                          style.visibility !== 'hidden' &&
+                          style.display !== 'none';
+                      };
+                      const clean = element =>
+                        (element.innerText || element.textContent || '')
+                          .trim().replace(/\s+/g, ' ');
+                      const control = Array.from(
+                        document.querySelectorAll('select')
+                      ).find(element => {
+                        const labels = element.labels
+                          ? Array.from(element.labels).map(item =>
+                              item.innerText || '')
+                          : [];
+                        return (element.getAttribute('aria-label') ||
+                          labels[0] || element.getAttribute('name') ||
+                          element.id || '').toLowerCase()
+                            .includes('select coach');
+                      });
+                      if (!control || !control.selectedOptions.length ||
+                          !visible(control)) return false;
+                      const selected = clean(control.selectedOptions[0]);
+                      const selectedMatch = selected.match(
+                        /^([A-Z][A-Z0-9_-]*)/i);
+                      if (!selectedMatch ||
+                          selectedMatch[1].toUpperCase() !== expectedCoach) {
+                        return false;
+                      }
+                      const roots = Array.from(document.querySelectorAll(
+                        '.seat-layout-view')).filter(visible);
+                      if (roots.length !== 1) return false;
+                      const root = roots[0];
+                      const coachLabel = Array.from(root.querySelectorAll(
+                        'span, div, p, small')).filter(visible)
+                        .map(clean).map(text => text.match(
+                          /^COACH\s*:\s*([A-Z][A-Z0-9_-]*)$/i))
+                        .find(Boolean);
+                      if (coachLabel &&
+                          coachLabel[1].toUpperCase() !== expectedCoach) {
+                        return false;
+                      }
+                      const buttons = Array.from(root.querySelectorAll(
+                        '[id^="floor-"] button, [id^="floor-"] [role="button"]'
+                      )).filter(visible);
+                      const empty = Array.from(root.querySelectorAll(
+                        '[role="status"], p, span, div')).filter(visible)
+                        .some(element => [
+                          'no seats in this coach',
+                          'this coach has no seats',
+                          'no seat map available for this coach',
+                        ].includes(clean(element).toLowerCase()));
+                      if (empty) return buttons.length === 0;
+                      if (buttons.length === 0) return false;
+                      return buttons.every(button => {
+                        const label = button.getAttribute('aria-label') ||
+                          clean(button) || button.getAttribute('title') || '';
+                        const match = label.match(
+                          /(?:^|\s)([A-Z][A-Z0-9_-]*)-\d+(?:\s|$)/i);
+                        return !!match &&
+                          match[1].toUpperCase() === expectedCoach;
+                      });
+                    }""",
+                    arg=option.coach,
+                    timeout=5_000,
+                )
+            except (PlaywrightError, PlaywrightTimeoutError):
+                observations.append(
+                    CoachMapObservation(
+                        option.coach,
+                        CoachInspectionState.UNREADABLE,
+                        None,
+                        "The visible seat map did not finish updating to this "
+                        "coach or expose uniquely labeled seats.",
                     )
                 )
                 continue
@@ -1088,6 +1237,7 @@ def inspect_visible_coach_maps(
                         option.coach,
                         CoachInspectionState.UNREADABLE,
                         None,
+                        "The seat-map DOM snapshot did not have the expected structure.",
                     )
                 )
                 continue
@@ -1111,6 +1261,8 @@ def inspect_visible_coach_maps(
                         option.coach,
                         CoachInspectionState.UNREADABLE,
                         None,
+                        "The selected coach, seat-map context, or seat list "
+                        "changed between the two snapshots.",
                     )
                 )
                 continue
@@ -1130,6 +1282,8 @@ def inspect_visible_coach_maps(
                             option.coach,
                             CoachInspectionState.UNREADABLE,
                             None,
+                            "The coach reported no seats while seat buttons "
+                            "were visible.",
                         )
                     )
                 continue
@@ -1154,6 +1308,7 @@ def inspect_visible_coach_maps(
                         option.coach,
                         CoachInspectionState.UNREADABLE,
                         None,
+                        "The coach did not expose a complete readable seat list.",
                     )
                 )
     finally:
@@ -1192,6 +1347,9 @@ def inspect_seat_map_page(
     requested_train: str | None = None,
     requested_class: str | None = None,
     journey_date: str | None = None,
+    booking: BookingInspection | None = None,
+    book_now_clicked: bool = False,
+    passenger_count: int = 4,
 ) -> SeatMapInspection:
     """Inspect visible maps, changing only the coach selector when needed."""
     url = page.url
@@ -1210,7 +1368,8 @@ def inspect_seat_map_page(
             official_site=True,
         )
 
-    booking = inspect_booking_page(page)
+    if booking is None:
+        booking = inspect_booking_page(page)
     if not booking.inspected:
         status = (
             SeatMapInspectionStatus.NOT_OFFICIAL
@@ -1229,6 +1388,8 @@ def inspect_seat_map_page(
         booking,
         requested_train,
         requested_class,
+        book_now_clicked=book_now_clicked,
+        passenger_count=passenger_count,
     )
     if target is None:
         return _stopped_inspection(
@@ -1347,6 +1508,11 @@ def inspect_seat_map_page(
         for item in navigation_observations
         if item.state is CoachInspectionState.UNREADABLE
     }
+    inspection_reasons = {
+        item.coach: item.reason
+        for item in navigation_observations
+        if item.reason
+    }
     navigation_snapshots = tuple(
         item.snapshot
         for item in navigation_observations
@@ -1422,6 +1588,7 @@ def inspect_seat_map_page(
         navigation_coaches,
         empty_coaches,
         unreadable_coaches,
+        inspection_reasons,
     )
     structural_issues = (
         *_snapshot_structure_issues(snapshot, "Initial snapshot"),
@@ -1434,11 +1601,15 @@ def inspect_seat_map_page(
 
     map_train = snapshot["trainName"]
     confirmed_train = confirmation_snapshot["trainName"]
-    if map_train != confirmed_train:
+    if normalize_train_name(map_train or "") != normalize_train_name(
+        confirmed_train or ""
+    ):
         consistency_verified = False
     if not map_train:
         map_train = confirmed_train
-    if map_train and map_train.strip().casefold() != selected_train.strip().casefold():
+    if map_train and normalize_train_name(map_train) != normalize_train_name(
+        selected_train
+    ):
         return _stopped_inspection(
             booking.url,
             SeatMapInspectionStatus.AMBIGUOUS_CONTEXT,
@@ -1531,6 +1702,7 @@ def inspect_seat_map_page(
                 selected_class,
                 seats,
                 coach_coverage,
+                passenger_count,
             )
         )
     else:
@@ -1618,6 +1790,7 @@ def inspect_current_seat_map(
     requested_train: str | None = None,
     requested_class: str | None = None,
     journey_date: str | None = None,
+    passenger_count: int = 4,
 ) -> SeatMapInspection:
     """Inspect the current CDP page without navigating or interacting."""
     with connected_edge_page() as page:
@@ -1626,4 +1799,5 @@ def inspect_current_seat_map(
             requested_train=requested_train,
             requested_class=requested_class,
             journey_date=journey_date,
+            passenger_count=passenger_count,
         )

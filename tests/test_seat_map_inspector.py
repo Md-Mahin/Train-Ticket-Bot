@@ -70,14 +70,25 @@ class FakePage:
         return self.confirmation_snapshot
 
 
-def _seat(seat_id, enabled, status=None, *, conflict=False, coach="KHA"):
-    return {
+def _seat(
+    seat_id,
+    enabled,
+    status=None,
+    *,
+    conflict=False,
+    coach="KHA",
+    class_names=None,
+):
+    result = {
         "seatId": seat_id,
         "coach": coach,
         "enabled": enabled,
         "explicitStatus": status,
         "conflictingState": conflict,
     }
+    if class_names is not None:
+        result["classNames"] = list(class_names)
+    return result
 
 
 def seat_map_snapshot(seats=None, *, coaches=None, **overrides):
@@ -110,11 +121,12 @@ def booking_inspection(
     travel_class=TRAVEL_CLASS,
     availability="Available Tickets: 7",
     enabled_book_now=True,
+    book_now_disabled=False,
     extra_results=(),
     login_status=LoginStatus.LOGGED_IN,
 ):
     controls = (
-        (BookNowControl("button", "", False),)
+        (BookNowControl("button", "", book_now_disabled),)
         if enabled_book_now
         else ()
     )
@@ -148,6 +160,82 @@ def booking_inspection(
 
 
 class SeatMapInspectionSafetyTests(unittest.TestCase):
+    def test_temporary_disabled_book_now_after_click_does_not_block_map_inspection(self):
+        page = FakePage(OFFICIAL_URL, seat_map_snapshot())
+        captured_booking = booking_inspection(
+            enabled_book_now=True,
+            book_now_disabled=True,
+        )
+
+        result = inspect_seat_map_page(
+            page,
+            requested_train=TRAIN,
+            requested_class=TRAVEL_CLASS,
+            journey_date=JOURNEY_DATE,
+            booking=captured_booking,
+            book_now_clicked=True,
+        )
+
+        self.assertIs(result.status, SeatMapInspectionStatus.INSPECTED)
+        self.assertTrue(result.consistency_verified)
+        self.assertTrue(result.coach_coverage_complete)
+        self.assertEqual(page.evaluate_calls, 2)
+
+    def test_disabled_book_now_still_blocks_before_click(self):
+        page = FakePage(OFFICIAL_URL, seat_map_snapshot())
+        captured_booking = booking_inspection(
+            enabled_book_now=True,
+            book_now_disabled=True,
+        )
+
+        result = inspect_seat_map_page(
+            page,
+            requested_train=TRAIN,
+            requested_class=TRAVEL_CLASS,
+            booking=captured_booking,
+        )
+
+        self.assertIs(
+            result.status,
+            SeatMapInspectionStatus.CLASS_NOT_ELIGIBLE,
+        )
+        self.assertIs(
+            result.class_eligibility,
+            SeatMapEligibility.NO_ENABLED_BOOK_NOW,
+        )
+        self.assertEqual(page.evaluate_calls, 0)
+
+    def test_supplied_booking_snapshot_is_reused_without_reinspection(self):
+        page = FakePage(
+            OFFICIAL_URL,
+            seat_map_snapshot(
+                headingVisible=False,
+                seatMapContextVisible=False,
+                coachControlVisible=False,
+                coachOptions=[],
+                selectedCoachLabel=None,
+                coachLabel=None,
+                seatButtons=[],
+                floorCount=0,
+            ),
+        )
+        captured_booking = booking_inspection()
+
+        with patch(
+            "seat_map_inspector.inspect_booking_page",
+            side_effect=AssertionError("supplied snapshot should be reused"),
+        ) as inspect_booking:
+            result = inspect_seat_map_page(
+                page,
+                requested_train=TRAIN,
+                requested_class=TRAVEL_CLASS,
+                booking=captured_booking,
+            )
+
+        self.assertIs(result.status, SeatMapInspectionStatus.NOT_VISIBLE)
+        inspect_booking.assert_not_called()
+        self.assertEqual(page.evaluate_calls, 1)
+
     def test_http_and_external_origins_are_rejected_before_page_inspection(self):
         for url in (
             OFFICIAL_URL.replace("https://", "http://"),
@@ -254,6 +342,131 @@ class SeatMapInspectionSafetyTests(unittest.TestCase):
 
 
 class SeatMapInspectionTests(unittest.TestCase):
+    def test_64_available_vs_72_displayed_is_informational(self):
+        snapshot = seat_map_snapshot(
+            coaches=[{"label": "KHA - 72 Seat(s)", "selected": True}],
+            seats=[_seat(f"KHA-{number}", True) for number in range(1, 65)],
+        )
+
+        result = self.inspect(FakePage(OFFICIAL_URL, snapshot))
+
+        self.assertIs(result.status, SeatMapInspectionStatus.INSPECTED)
+        self.assertTrue(result.coach_coverage_complete)
+        self.assertTrue(result.consistency_verified)
+        self.assertTrue(result.availability_mismatch)
+        self.assertEqual(result.coaches[0].displayed_seat_count, 72)
+        self.assertEqual(result.coaches[0].available_count, 64)
+        self.assertIsNotNone(result.recommendation)
+
+    def test_inspection_recommends_configured_passenger_count(self):
+        snapshot = seat_map_snapshot(
+            seats=[_seat(f"KHA-{number}", True) for number in range(1, 5)]
+        )
+
+        result = self.inspect(
+            FakePage(OFFICIAL_URL, snapshot),
+            passenger_count=2,
+        )
+
+        self.assertIs(result.status, SeatMapInspectionStatus.INSPECTED)
+        self.assertIsNotNone(result.recommendation)
+        self.assertEqual(len(result.recommendation.seats), 2)
+        self.assertIs(
+            result.recommendation.status,
+            RecommendationStatus.ADJACENT_SEATS,
+        )
+
+    def test_railway_available_css_class_is_inspected_as_available(self):
+        snapshot = seat_map_snapshot(
+            seats=[
+                _seat(
+                    "KHA-1",
+                    True,
+                    class_names=("btn-seat", "seat-available"),
+                ),
+                _seat("KHA-2", True, "Available"),
+                _seat("KHA-3", True, "Available"),
+                _seat("KHA-4", True, "Available"),
+            ]
+        )
+
+        result = self.inspect(FakePage(OFFICIAL_URL, snapshot))
+
+        self.assertIs(result.seats[0].status, SeatStatus.AVAILABLE)
+        self.assertEqual(result.observed_available_seat_count, 4)
+        self.assertIs(
+            result.recommendation.status,
+            RecommendationStatus.ADJACENT_SEATS,
+        )
+
+    def test_railway_selected_and_available_classes_mean_selected(self):
+        snapshot = seat_map_snapshot(
+            seats=[
+                _seat(
+                    "KHA-1",
+                    True,
+                    class_names=(
+                        "btn-seat",
+                        "seat-selected",
+                        "seat-available",
+                    ),
+                ),
+                _seat("KHA-2", True, "Available"),
+                _seat("KHA-3", True, "Available"),
+                _seat("KHA-4", True, "Available"),
+            ]
+        )
+
+        result = self.inspect(FakePage(OFFICIAL_URL, snapshot))
+
+        self.assertIs(result.seats[0].status, SeatStatus.SELECTED)
+        self.assertEqual(result.coaches[0].selected_count, 1)
+
+    def test_conflicting_css_and_explicit_statuses_are_unknown(self):
+        snapshot = seat_map_snapshot(
+            seats=[
+                _seat(
+                    "KHA-1",
+                    True,
+                    class_names=("seat-available", "seat-booked"),
+                ),
+                _seat("KHA-2", True, "Available"),
+                _seat("KHA-3", True, "Available"),
+                _seat("KHA-4", True, "Available"),
+            ]
+        )
+
+        result = self.inspect(FakePage(OFFICIAL_URL, snapshot))
+
+        self.assertIs(result.seats[0].status, SeatStatus.UNKNOWN)
+        self.assertIsNone(result.recommendation)
+
+    def test_non_available_railway_css_classes_keep_explicit_states(self):
+        snapshot = seat_map_snapshot(
+            seats=[
+                _seat("KHA-1", False, class_names=("seat-unavailable",)),
+                _seat("KHA-2", False, class_names=("seat-selected",)),
+                _seat("KHA-3", False, class_names=("seat-progress",)),
+                _seat("KHA-4", False, class_names=("seat-booked",)),
+            ]
+        )
+
+        result = self.inspect(FakePage(OFFICIAL_URL, snapshot))
+
+        self.assertEqual(
+            [seat.status for seat in result.seats],
+            [
+                SeatStatus.UNAVAILABLE,
+                SeatStatus.SELECTED,
+                SeatStatus.IN_PROGRESS,
+                SeatStatus.BOOKED,
+            ],
+        )
+        self.assertIs(
+            result.recommendation.status,
+            RecommendationStatus.INSUFFICIENT_AVAILABILITY,
+        )
+
     def test_uninspected_coach_is_not_called_empty(self):
         options = (
             CoachOption("GA", 6, True),
@@ -575,6 +788,8 @@ class SeatMapInspectionTests(unittest.TestCase):
         self.assertFalse(result.coach_coverage_complete)
         self.assertIsNone(result.recommendation)
         self.assertIn("Some coaches were not inspected", result.message)
+        self.assertIn("GA (uninspected)", result.message)
+        self.assertIn("seat DOM was not explicitly inspected", result.message)
 
     def test_three_verified_seats_are_insufficient_when_coach_coverage_is_complete(self):
         snapshot = seat_map_snapshot(
@@ -1091,6 +1306,53 @@ class VisibleCoachNavigationTests(unittest.TestCase):
             },
         )
 
+    def test_waits_for_each_seat_map_to_render_the_selected_coach(self):
+        class DelayedCoachRenderPage(FakeNativeCoachPage):
+            def __init__(self, options, original_label):
+                super().__init__(options, original_label)
+                self.map_ready_for = original_label.split(" - ", 1)[0]
+
+            def wait_for_function(self, script, *, arg, timeout):
+                super().wait_for_function(script, arg=arg, timeout=timeout)
+                if "const roots = Array.from(document.querySelectorAll(" in script:
+                    self.map_ready_for = arg
+
+            def evaluate(self, script, selector):
+                snapshot = super().evaluate(script, selector)
+                selected = self.selected_label.split(" - ", 1)[0]
+                if selected != self.map_ready_for:
+                    stale = self.map_ready_for
+                    snapshot["selectedCoachLabel"] = self.selected_label
+                    snapshot["coachLabel"] = stale
+                    snapshot["seatButtons"] = [
+                        {
+                            "seatId": f"{stale}-{index}",
+                            "coach": stale,
+                            "enabled": True,
+                            "explicitStatus": "Available",
+                            "conflictingState": False,
+                        }
+                        for index in range(1, 5)
+                    ]
+                return snapshot
+
+        options = (
+            CoachOption("KHA", 5, True),
+            CoachOption("GA", 4, False),
+        )
+        page = DelayedCoachRenderPage(options, "KHA - 5 Seat(s)")
+
+        observations = inspect_visible_coach_maps(page, options)
+
+        self.assertEqual(
+            {item.coach: item.state for item in observations},
+            {
+                "KHA": CoachInspectionState.FULLY_INSPECTED,
+                "GA": CoachInspectionState.FULLY_INSPECTED,
+            },
+        )
+        self.assertEqual(page.selected_label, "KHA - 5 Seat(s)")
+
     def test_explicit_empty_coach_is_covered_and_not_treated_as_uninspected(self):
         options = (
             CoachOption("KHA", 5, True),
@@ -1171,6 +1433,8 @@ class VisibleCoachNavigationTests(unittest.TestCase):
         self.assertFalse(result.coach_coverage_complete)
         self.assertIs(states["GA"], CoachInspectionState.UNREADABLE)
         self.assertIsNone(result.recommendation)
+        self.assertIn("GA (unreadable)", result.message)
+        self.assertIn("expected structure", result.message)
 
     def test_duplicate_seat_ids_in_navigated_coach_fail_closed(self):
         options = (

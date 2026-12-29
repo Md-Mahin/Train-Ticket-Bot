@@ -1,9 +1,11 @@
 import argparse
+from collections.abc import Callable
 
 from playwright.sync_api import Error as PlaywrightError
 
 from booking_inspector import inspect_current_booking_page
 from booking_config import (
+    BookingConfig,
     BookingConfigError,
     DEFAULT_CONFIG_PATH,
     load_booking_config,
@@ -15,10 +17,17 @@ from browser_manager import (
     inspect_page_login,
     is_official_railway_page,
 )
-from booking_inspector import inspect_booking_page
+from booking_inspector import inspect_booking_page, normalize_train_name
 from scheduler import wait_until_opening
 from seat_selector import SelectionStatus, select_recommended_seats
-from train_search import TrainMatchStatus, match_exact_train, perform_visible_search
+from train_search import (
+    TrainMatchStatus,
+    match_exact_train,
+    open_exact_train_class_seat_map,
+    perform_visible_search,
+    wait_for_exact_class_book_now,
+    wait_for_visible_train_results,
+)
 from homepage_inspector import inspect_public_homepage
 from seat_map_inspector import (
     CoachInspectionState,
@@ -28,6 +37,7 @@ from seat_map_inspector import (
 )
 from seat_selection import (
     RecommendationStatus,
+    RecommendedSeat,
     SeatMapEligibility,
     assess_seat_map_eligibility,
 )
@@ -37,26 +47,52 @@ def _console_text(value: str) -> str:
     return value.encode("ascii", errors="backslashreplace").decode("ascii")
 
 
+def _are_consecutive_seats(
+    seats: tuple[RecommendedSeat, ...],
+    requested_count: int,
+) -> bool:
+    if len(seats) != requested_count or not seats or not seats[0].coach.strip():
+        return False
+
+    coach = seats[0].coach
+    seat_numbers = []
+    for seat in seats:
+        prefix, separator, number = seat.seat_id.rpartition("-")
+        if (
+            seat.coach.casefold() != coach.casefold()
+            or not separator
+            or prefix.casefold() != seat.coach.casefold()
+            or not number.isdecimal()
+        ):
+            return False
+        seat_numbers.append(int(number))
+
+    return (
+        len(set(seat_numbers)) == requested_count
+        and max(seat_numbers) - min(seat_numbers) == requested_count - 1
+    )
+
+
 def _print_connection_check() -> int:
     print("1. Browser connection")
-    print("Checking Microsoft Edge at http://127.0.0.1:9222...")
+    print("Checking the detected default browser at http://127.0.0.1:9222...")
     try:
         url, title = get_edge_page_info()
     except (PlaywrightError, RuntimeError) as error:
         print(f"NOT_CONNECTED: {_console_text(str(error))}")
-        print("Start Edge with: .\\start_edge.ps1")
+        print("Start the detected default browser with: .\\start_edge.ps1")
         print("Keep it running, then retry this command.")
         return 1
 
     print("Connected successfully.")
     print(f"Current URL: {_console_text(url)}")
     print(f"Current page title: {_console_text(title)}")
-    print("Edge remains open; the Playwright client is disconnected.")
+    print("The default browser remains open; the Playwright client is disconnected.")
     return 0
 
 
 def _print_homepage_inspection() -> int:
-    print("Connecting to Microsoft Edge at http://127.0.0.1:9222...")
+    print("Connecting to the detected default browser at http://127.0.0.1:9222...")
     try:
         inspection = inspect_public_homepage()
     except (PlaywrightError, RuntimeError) as error:
@@ -104,13 +140,13 @@ def _print_homepage_inspection() -> int:
         "Visible Search Trains button:",
         inspection.search_button_label or "not found",
     )
-    print("Disconnected from Edge. Edge remains open.")
+    print("Disconnected from the default browser. It remains open.")
     return 0
 
 
-def _print_booking_inspection() -> int:
+def _print_booking_inspection(passenger_count: int = 4) -> int:
     print("1. Browser connection")
-    print("Connecting to Microsoft Edge at http://127.0.0.1:9222...")
+    print("Connecting to the detected default browser at http://127.0.0.1:9222...")
     try:
         inspection = inspect_current_booking_page()
     except (PlaywrightError, RuntimeError) as error:
@@ -139,8 +175,8 @@ def _print_booking_inspection() -> int:
     if not inspection.inspected:
         print(inspection.message)
         if inspection.login_status is LoginStatus.LOGGED_OUT:
-            print("Please log in manually in Edge and solve CAPTCHA.")
-        print("Disconnected from Edge. Edge remains open.")
+            print("Please log in manually in the default browser and solve CAPTCHA.")
+        print("Disconnected from the default browser. It remains open.")
         return 0
 
     print("Official HTTPS domain: verified")
@@ -190,14 +226,15 @@ def _print_booking_inspection() -> int:
                     eligibility = assess_seat_map_eligibility(
                         seat_class.availability,
                         enabled_book_now,
+                        passenger_count,
                     )
                     if eligibility is SeatMapEligibility.ZERO_AVAILABILITY:
                         print("        Seat-map review: skipped (zero displayed tickets).")
                         continue
-                    if eligibility is SeatMapEligibility.FEWER_THAN_FOUR:
+                    if eligibility is SeatMapEligibility.FEWER_THAN_REQUIRED:
                         print(
-                            "        Seat-map review: skipped (fewer than four "
-                            "displayed tickets)."
+                            "        Seat-map review: skipped (fewer than "
+                            f"{passenger_count} displayed tickets)."
                         )
                         continue
                     if eligibility is SeatMapEligibility.UNKNOWN_AVAILABILITY:
@@ -236,9 +273,9 @@ def _print_booking_inspection() -> int:
 
     print(
         "Displayed result counts are not coach/seat-map availability and do not "
-        "guarantee four seats."
+        "guarantee the requested number of seats."
     )
-    print("Disconnected from Edge. Edge remains open.")
+    print("Disconnected from the default browser. It remains open.")
     return 0
 
 
@@ -246,13 +283,15 @@ def _print_seat_map_inspection(
     train_name: str | None,
     travel_class: str,
     journey_date: str | None,
+    passenger_count: int = 4,
 ) -> int:
-    print("Connecting to Microsoft Edge at http://127.0.0.1:9222...")
+    print("Connecting to the detected default browser at http://127.0.0.1:9222...")
     try:
         inspection = inspect_current_seat_map(
             requested_train=train_name,
             requested_class=travel_class,
             journey_date=journey_date,
+            passenger_count=passenger_count,
         )
     except (PlaywrightError, RuntimeError) as error:
         print(f"Connection or inspection failed: {_console_text(str(error))}")
@@ -352,22 +391,25 @@ def _print_seat_map_inspection(
 
         recommendation = inspection.recommendation
         if recommendation is None:
-            print("Four-seat recommendation: withheld.")
+            print("Seat recommendation: withheld.")
         elif recommendation.status is RecommendationStatus.INSUFFICIENT_AVAILABILITY:
-            print("Four-seat recommendation: INSUFFICIENT_AVAILABILITY")
+            print("Seat recommendation: INSUFFICIENT_AVAILABILITY")
             print(recommendation.explanation)
         elif recommendation.status is RecommendationStatus.INVALID_SEAT_MAP:
-            print("Four-seat recommendation: withheld (invalid seat records).")
+            print("Seat recommendation: withheld (invalid seat records).")
             print(recommendation.explanation)
         else:
             grouping = (
-                "four adjacent seats in one coach"
+                f"{passenger_count} adjacent seat(s) in one coach"
                 if recommendation.status is RecommendationStatus.ADJACENT_SEATS
                 else "one coach"
                 if recommendation.status is RecommendationStatus.SINGLE_COACH
                 else "multiple coaches"
             )
-            print(f"Four-seat recommendation for review ({grouping}):")
+            print(
+                f"{passenger_count}-seat recommendation for review "
+                f"({grouping}):"
+            )
             for seat in recommendation.seats:
                 print(
                     f"  {_console_text(seat.coach)} - "
@@ -386,7 +428,7 @@ def _print_seat_map_inspection(
         "changed the visible selector and was restored when possible. Payment, "
         "OTP, and final confirmation remain manual."
     )
-    print("Disconnected from Edge. Edge remains open.")
+    print("Disconnected from the default browser. It remains open.")
     return 0
 
 
@@ -409,12 +451,34 @@ def _print_config(config) -> None:
         print(f"{label}: {value}")
 
 
-def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
+def _configured_passenger_count(config_path: str) -> int | None:
     try:
-        config = load_booking_config(config_path)
+        return load_booking_config(config_path).passenger_count
     except BookingConfigError as error:
-        print(f"INVALID_CONFIGURATION: {_console_text(str(error))}")
-        return 2
+        print(f"CONFIGURATION_ERROR: {_console_text(str(error))}")
+        return None
+
+
+def _run_scheduled_workflow(
+    config_path: str,
+    confirm: bool,
+    *,
+    runtime_config: BookingConfig | None = None,
+    status_callback: Callable[[str], None] | None = None,
+) -> int:
+    def report(message: str) -> None:
+        if status_callback is not None:
+            status_callback(message)
+
+    if runtime_config is None:
+        try:
+            config = load_booking_config(config_path)
+        except BookingConfigError as error:
+            print(f"INVALID_CONFIGURATION: {_console_text(str(error))}")
+            report(f"Invalid configuration: {error}")
+            return 2
+    else:
+        config = runtime_config
 
     _print_config(config)
     if confirm:
@@ -428,10 +492,14 @@ def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
             return 0
 
     print("1. Browser connection")
+    report("Connecting to the detected default browser session...")
     try:
-        with connected_edge_page() as page:
+        with connected_edge_page(
+            launch_if_missing=runtime_config is None,
+        ) as page:
             if not is_official_railway_page(page.url):
                 print("WRONG_WEBSITE: Navigate manually to the official HTTPS Railway origin.")
+                report("Workflow stopped: the current page is not the official Railway site.")
                 return 1
 
             login = inspect_page_login(page)
@@ -439,19 +507,16 @@ def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
                 "Railway Workflow:",
                 login.status.name,
             )
-            if login.status is LoginStatus.LOGGED_OUT:
+            if login.status is not LoginStatus.LOGGED_IN:
                 print(
-                    "SESSION_EXPIRED: visible login/session workflow is not verified. "
-                    "Log in manually and rerun."
+                    "LOGIN_NOT_VERIFIED: visible login status is "
+                    f"{login.status.name}. Log in manually and rerun."
                 )
+                report("Login is not verified. Log in manually, then retry.")
                 return 1
-            if login.status is LoginStatus.UNKNOWN:
-                print(
-                    "Authentication is not independently verified. The workflow "
-                    "will continue only if the required visible search form is present."
-                )
 
             print("Waiting for booking time...")
+            report("Login verified. Waiting for the configured booking time...")
             try:
                 wait_until_opening(
                     config,
@@ -463,30 +528,52 @@ def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
                 )
             except KeyboardInterrupt:
                 print("\nCancelled by Ctrl+C.")
+                report("Workflow cancelled while waiting for booking time.")
                 return 130
             print("\nConfigured booking time reached.")
+            report("Booking time reached. Searching for the configured train...")
 
             login = inspect_page_login(page)
-            if login.status is LoginStatus.LOGGED_OUT:
+            if login.status is not LoginStatus.LOGGED_IN:
                 print(
-                    "SESSION_EXPIRED: visible Railway workflow could not be "
-                    "verified after the wait. Log in manually and restart."
+                    "LOGIN_NOT_VERIFIED: visible login status after the wait is "
+                    f"{login.status.name}. Log in manually and restart."
                 )
+                report("Login verification was lost while waiting. Workflow stopped.")
                 return 1
 
             print("Searching with the normal visible search form...")
             perform_visible_search(page, config)
+            if not wait_for_visible_train_results(page):
+                print(
+                    "No visible train result cards appeared after search; "
+                    "inspecting the current page state."
+                )
 
             booking = inspect_booking_page(page)
             if not booking.inspected:
                 print(f"TRAIN_SEARCH_FAILED: {booking.message}")
+                report(f"Train results could not be inspected: {booking.message}")
                 return 1
 
             match = match_exact_train(booking, config)
             if match.status is not TrainMatchStatus.MATCHED:
-                print(f"{match.status.name}: {match.message}")
+                stopped_message = f"{match.status.name}: {match.message}"
+                print(stopped_message)
+                report(stopped_message)
                 return 1
             print(match.message)
+            report("Exact train matched. Inspecting class and seat availability...")
+
+            if not wait_for_exact_class_book_now(
+                page,
+                config.train_name,
+                config.travel_class,
+            ):
+                print(
+                    "The exact class BOOK NOW control did not appear before "
+                    "seat-map eligibility inspection."
+                )
 
             print("Inspecting the requested class and visible seat map...")
             inspection = inspect_seat_map_page(
@@ -494,25 +581,56 @@ def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
                 requested_train=config.train_name,
                 requested_class=config.travel_class,
                 journey_date=config.journey_date.strftime("%d-%b-%Y"),
+                booking=booking,
+                passenger_count=config.passenger_count,
             )
             if inspection.status is SeatMapInspectionStatus.NOT_VISIBLE:
                 print(
-                    "The seat map is not visible. Open it manually in Edge "
-                    "(the assistant will not click BOOK NOW), then press Enter."
+                    "Opening the exact configured train/class seat panel..."
                 )
+                current_booking = inspect_booking_page(page)
+                current_match = match_exact_train(current_booking, config)
+                if (
+                    not current_booking.inspected
+                    or current_match.status is not TrainMatchStatus.MATCHED
+                    or not is_official_railway_page(page.url)
+                ):
+                    print(
+                        "CONTEXT_CHANGED: exact official train/class context "
+                        "was not verified before opening the seat panel."
+                    )
+                    report("Train context changed before opening the seat panel.")
+                    return 1
                 try:
-                    input()
-                except (KeyboardInterrupt, EOFError):
-                    print("\nSeat-map inspection cancelled; no seats were selected.")
-                    return 130
+                    open_exact_train_class_seat_map(
+                        page,
+                        current_booking,
+                        config,
+                    )
+                except (PlaywrightError, RuntimeError) as error:
+                    print(f"SEAT_PANEL_FAILED: {_console_text(str(error))}")
+                    report(f"Seat panel could not be opened: {error}")
+                    return 1
                 inspection = inspect_seat_map_page(
                     page,
                     requested_train=config.train_name,
                     requested_class=config.travel_class,
                     journey_date=config.journey_date.strftime("%d-%b-%Y"),
+                    booking=current_booking,
+                    book_now_clicked=True,
+                    passenger_count=config.passenger_count,
                 )
             print(f"Seat-map status: {inspection.status.value}")
             print(inspection.message)
+            for coach in inspection.coach_coverage:
+                if coach.state not in {
+                    CoachInspectionState.FULLY_INSPECTED,
+                    CoachInspectionState.GENUINELY_EMPTY,
+                }:
+                    print(
+                        f"Coach inspection failed: {coach.coach} "
+                        f"({coach.state.value}) — {coach.reason}"
+                    )
 
             coverage_states = {
                 CoachInspectionState.FULLY_INSPECTED,
@@ -528,8 +646,8 @@ def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
                     for coach in inspection.coach_coverage
                 )
                 or inspection.train_name is None
-                or inspection.train_name.strip().casefold()
-                != config.train_name.strip().casefold()
+                or normalize_train_name(inspection.train_name)
+                != normalize_train_name(config.train_name)
                 or inspection.travel_class is None
                 or inspection.travel_class.strip().casefold()
                 != config.travel_class.strip().casefold()
@@ -543,15 +661,20 @@ def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
                     "coach coverage, or existing seat selection did not pass "
                     "the safety checks."
                 )
+                report("Seat-map safety checks failed; no seats were selected.")
                 return 1
 
             recommendation = inspection.recommendation
             if recommendation is None:
-                print("SEAT_SELECTION_STOPPED: no safe four-seat selection was made.")
+                print(
+                    "SEAT_SELECTION_STOPPED: no safe recommendation for "
+                    f"{config.passenger_count} passenger(s) was made."
+                )
+                report("No safe seat recommendation was available.")
                 return 1
             if (
-                recommendation.train.strip().casefold()
-                != config.train_name.strip().casefold()
+                normalize_train_name(recommendation.train)
+                != normalize_train_name(config.train_name)
                 or recommendation.journey_date.strip().casefold()
                 != config.journey_date.strftime("%d-%b-%Y").casefold()
                 or recommendation.travel_class.strip().casefold()
@@ -561,9 +684,57 @@ def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
                     "RECOMMENDATION_CONTEXT_CHANGED: recommendation does not "
                     "match the configured train, date, and class."
                 )
+                report("Recommendation context did not match the configuration.")
                 return 1
-            if len(recommendation.seats) != 4:
-                print("INSUFFICIENT_SEATS: recommendation did not contain exactly four seats.")
+            allowed_groupings = {
+                RecommendationStatus.ADJACENT_SEATS,
+                RecommendationStatus.SINGLE_COACH,
+                RecommendationStatus.MULTIPLE_COACHES,
+            }
+            if recommendation.status not in allowed_groupings:
+                print(
+                    "SELECTION_STOPPED: recommendation grouping is not "
+                    "eligible for selection."
+                )
+                report("Seat recommendation grouping failed safety checks.")
+                return 1
+            if len(recommendation.seats) != config.passenger_count:
+                print(
+                    "INSUFFICIENT_SEATS: recommendation did not contain "
+                    f"exactly {config.passenger_count} seat(s)."
+                )
+                report("Recommended seats did not match the passenger count.")
+                return 1
+            if (
+                recommendation.status is RecommendationStatus.ADJACENT_SEATS
+                and not _are_consecutive_seats(
+                    recommendation.seats,
+                    config.passenger_count,
+                )
+            ):
+                print(
+                    "SELECTION_STOPPED: adjacent recommendation must contain "
+                    f"{config.passenger_count} consecutive seats in the same "
+                    "coach."
+                )
+                report("Adjacent seat recommendation failed safety checks.")
+                return 1
+            recommendation_coaches = {
+                seat.coach.strip().casefold()
+                for seat in recommendation.seats
+            }
+            if (
+                recommendation.status is RecommendationStatus.SINGLE_COACH
+                and len(recommendation_coaches) != 1
+            ) or (
+                recommendation.status is RecommendationStatus.MULTIPLE_COACHES
+                and len(recommendation_coaches) < 2
+            ):
+                print(
+                    "SELECTION_STOPPED: recommendation seats do not match "
+                    "their verified coach grouping."
+                )
+                report("Recommended coach grouping failed safety checks.")
                 return 1
 
             candidates = tuple(recommendation.seats)
@@ -578,15 +749,52 @@ def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
                     "CONTEXT_CHANGED: current Railway page no longer matches "
                     "the requested official train context."
                 )
+                report("Train context changed before seat selection.")
                 return 1
-            print("Selecting the four verified seat buttons...")
+            print(
+                f"Selecting the {config.passenger_count} verified seat "
+                "button(s)..."
+            )
+            report(f"Selecting {config.passenger_count} verified seat(s)...")
             selection = select_recommended_seats(page, candidates)
             if selection.status is not SelectionStatus.SUCCESS:
                 print(f"{selection.status.value.upper()}: {selection.message}")
+                report(f"Seat selection stopped: {selection.message}")
+                if selection.status is SelectionStatus.PARTIAL_SELECTION:
+                    observations = {
+                        observation.seat.seat_id.upper(): observation
+                        for observation in selection.observations
+                    }
+                    for label, seats in (
+                        ("Confirmed STILL_SELECTED", selection.still_selected),
+                        ("Confirmed CLEARED", selection.cleared),
+                        ("UNKNOWN", selection.unknown),
+                    ):
+                        reports = []
+                        for seat in seats:
+                            observation = observations.get(seat.seat_id.upper())
+                            if observation is None:
+                                state_text = "UNKNOWN (no observation)"
+                            else:
+                                observed = " -> ".join(
+                                    state.value.upper()
+                                    for state in observation.observed_states
+                                )
+                                state_text = observed or "UNKNOWN"
+                                if not observation.stable:
+                                    state_text += " (not stable)"
+                            reports.append(f"{seat.seat_id} [{state_text}]")
+                        print(f"{label}: {', '.join(reports) or 'none'}")
+                    print(
+                        "Selection stopped. Do not continue to confirmation or "
+                        "payment until the seat map is reviewed manually."
+                    )
                 return 1
 
             print("=" * 41)
-            print(" FOUR SEATS SUCCESSFULLY SELECTED")
+            print(
+                f" {config.passenger_count} SEATS SUCCESSFULLY SELECTED"
+            )
             print("=" * 41)
             print(f"Train: {config.train_name}")
             print(f"Class: {config.travel_class}")
@@ -599,18 +807,33 @@ def _run_scheduled_workflow(config_path: str, confirm: bool) -> int:
             return 0
     except (PlaywrightError, RuntimeError) as error:
         print(f"BROWSER_ERROR: {_console_text(str(error))}")
+        report(f"Browser workflow failed: {error}")
         return 1
+
+
+def run_runtime_workflow(
+    config: BookingConfig,
+    *,
+    status_callback: Callable[[str], None] | None = None,
+) -> int:
+    """Run the existing workflow with a validated in-memory GUI config."""
+    return _run_scheduled_workflow(
+        str(DEFAULT_CONFIG_PATH),
+        confirm=False,
+        runtime_config=config,
+        status_callback=status_callback,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Bangladesh Railway four-seat assistant."
+        description="Bangladesh Railway seat selection assistant."
     )
     parser.add_argument(
         "--run",
         action="store_true",
         help=(
-            "Start the scheduled search and four-seat selection workflow; "
+            "Start the scheduled search and configured seat selection workflow; "
             "booking confirmation and payment remain manual."
         ),
     )
@@ -623,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
         "--check-connection",
         "--check-edge",
         action="store_true",
-        help="Check the existing Edge CDP connection without changing the page.",
+        help="Check the detected default browser CDP connection without changing the page.",
     )
     parser.add_argument(
         "--inspect-results",
@@ -661,7 +884,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--class",
         dest="travel_class",
-        help="Class manually opened in Edge (required for seat-map inspection).",
+        help="Class manually opened in the default browser (required for seat-map inspection).",
     )
     parser.add_argument(
         "--journey-date",
@@ -677,7 +900,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_connection:
         return _print_connection_check()
     if args.full:
-        result = _print_booking_inspection()
+        passenger_count = _configured_passenger_count(args.config)
+        if passenger_count is None:
+            return 1
+        result = _print_booking_inspection(passenger_count)
         if result != 0:
             return result
         if args.travel_class:
@@ -685,6 +911,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.train,
                 args.travel_class,
                 args.journey_date,
+                passenger_count,
             )
         print(
             "Full workflow stopped before seat-map inspection: "
@@ -694,14 +921,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.inspect_seat_map:
         if not args.travel_class:
             parser.error("--inspect-seat-map requires --class")
+        passenger_count = _configured_passenger_count(args.config)
+        if passenger_count is None:
+            return 1
         return _print_seat_map_inspection(
             args.train,
             args.travel_class,
             args.journey_date,
+            passenger_count,
         )
     if args.inspect_homepage:
         return _print_homepage_inspection()
-    return _print_booking_inspection()
+    passenger_count = _configured_passenger_count(args.config)
+    if passenger_count is None:
+        return 1
+    return _print_booking_inspection(passenger_count)
 
 
 if __name__ == "__main__":
