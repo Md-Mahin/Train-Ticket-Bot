@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 
-from app_paths import booking_config_path, edge_profile_path
+from app_paths import booking_config_path, chrome_profile_path, edge_profile_path
 
 
 class UserDataPathTests(unittest.TestCase):
@@ -19,6 +19,14 @@ class UserDataPathTests(unittest.TestCase):
         self.assertEqual(
             path,
             Path(r"C:\Users\Tester\AppData\Local\TrainTicketBot\edge_profile"),
+        )
+
+    def test_chrome_profile_uses_separate_local_appdata_directory(self):
+        path = chrome_profile_path({"LOCALAPPDATA": r"C:\Users\Tester\AppData\Local"})
+
+        self.assertEqual(
+            path,
+            Path(r"C:\Users\Tester\AppData\Local\TrainTicketBot\chrome_profile"),
         )
 
 

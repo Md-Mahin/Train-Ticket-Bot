@@ -18,7 +18,7 @@ from browser_manager import (
     is_official_railway_page,
 )
 from booking_inspector import inspect_booking_page, normalize_train_name
-from scheduler import wait_until_opening
+from scheduler import opening_status, wait_until_opening
 from seat_selector import SelectionStatus, select_recommended_seats
 from train_search import (
     TrainMatchStatus,
@@ -440,8 +440,8 @@ def _print_config(config) -> None:
         ("from", "Origin"),
         ("to", "Destination"),
         ("journey_date", "Journey Date"),
-        ("booking_open_date", "Booking Date"),
-        ("booking_open_time", "Booking Opens"),
+        ("booking_open_date", "Ticket Release Date"),
+        ("booking_open_time", "Ticket Release Time"),
         ("timezone", "Timezone"),
         ("train_name", "Train"),
         ("travel_class", "Class"),
@@ -481,6 +481,10 @@ def _run_scheduled_workflow(
         config = runtime_config
 
     _print_config(config)
+    release_text = config.booking_opening.strftime(
+        "%d-%b-%Y at %I:%M %p Asia/Dhaka"
+    )
+    report(f"Calculated ticket release: {release_text}.")
     if confirm:
         try:
             answer = input("Start the scheduled workflow? [y/N]: ").strip()
@@ -515,23 +519,26 @@ def _run_scheduled_workflow(
                 report("Login is not verified. Log in manually, then retry.")
                 return 1
 
-            print("Waiting for booking time...")
-            report("Login verified. Waiting for the configured booking time...")
+            print(f"Ticket release: {release_text}")
+            report(f"Login verified. Ticket release is {release_text}.")
             try:
                 wait_until_opening(
                     config,
-                    update=lambda remaining: print(
-                        f"\rCountdown: {max(0, remaining):.0f} seconds",
-                        end="",
-                        flush=True,
+                    update=lambda remaining: (
+                        print(
+                            f"\r{opening_status(config, remaining)}",
+                            end="",
+                            flush=True,
+                        ),
+                        report(opening_status(config, remaining)),
                     ),
                 )
             except KeyboardInterrupt:
                 print("\nCancelled by Ctrl+C.")
                 report("Workflow cancelled while waiting for booking time.")
                 return 130
-            print("\nConfigured booking time reached.")
-            report("Booking time reached. Searching for the configured train...")
+            print("\nTicket release time reached.")
+            report("Ticket release time reached. Searching for the configured train...")
 
             login = inspect_page_login(page)
             if login.status is not LoginStatus.LOGGED_IN:

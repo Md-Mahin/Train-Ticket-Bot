@@ -44,6 +44,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="TrainTicketCLI",
+    icon=str(PROJECT_ROOT / "train_logo.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

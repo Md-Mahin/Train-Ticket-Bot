@@ -262,6 +262,10 @@ class ScheduledWorkflowIntegrationTests(unittest.TestCase):
             message="Four seats selected.",
         )
         output = io.StringIO()
+        statuses = []
+
+        def report_wait(config, *, update):
+            update(600)
 
         with (
             patch("main.load_booking_config", return_value=config),
@@ -271,7 +275,10 @@ class ScheduledWorkflowIntegrationTests(unittest.TestCase):
                 "main.inspect_page_login",
                 return_value=SimpleNamespace(status=LoginStatus.LOGGED_IN),
             ),
-            patch("main.wait_until_opening") as wait_until_opening,
+            patch(
+                "main.wait_until_opening",
+                side_effect=report_wait,
+            ) as wait_until_opening,
             patch("main.perform_visible_search") as perform_search,
             patch("main.inspect_booking_page", return_value=booking),
             patch("main.match_exact_train", return_value=match),
@@ -283,7 +290,11 @@ class ScheduledWorkflowIntegrationTests(unittest.TestCase):
             patch("builtins.input", return_value="y"),
             redirect_stdout(output),
         ):
-            result = main._run_scheduled_workflow("booking.json", confirm=True)
+            result = main._run_scheduled_workflow(
+                "booking.json",
+                confirm=True,
+                status_callback=statuses.append,
+            )
 
         self.assertEqual(result, 0)
         wait_until_opening.assert_called_once()
@@ -303,6 +314,8 @@ class ScheduledWorkflowIntegrationTests(unittest.TestCase):
         )
         select_seats.assert_called_once_with(page, recommended.seats)
         self.assertIn("GA-1", output.getvalue())
+        self.assertTrue(any("23-Jan-2027 at 08:00 AM Asia/Dhaka" in item for item in statuses))
+        self.assertTrue(any("00:10:00 remaining" in item for item in statuses))
         self.assertNotIn("GA-GA-1", output.getvalue())
         self.assertIn("Complete OTP, payment, and final confirmation manually.", output.getvalue())
 

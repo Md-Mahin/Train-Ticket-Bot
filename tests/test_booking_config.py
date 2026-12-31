@@ -18,6 +18,7 @@ def valid_config():
         "from": "Dhaka",
         "to": "Cox's Bazar",
         "journey_date": "30-Jan-2027",
+        # Legacy timing fields are retained in old configs and now ignored.
         "booking_open_date": "20-Jan-2027",
         "booking_open_time": "08:00:00",
         "timezone": "Asia/Dhaka",
@@ -30,23 +31,26 @@ def valid_config():
 class BookingConfigTests(unittest.TestCase):
     def test_neutral_first_run_template_is_valid(self):
         with CONFIG_TEMPLATE_PATH.open("r", encoding="utf-8") as handle:
-            config = validate_booking_config(json.load(handle))
+            template = json.load(handle)
 
-        self.assertEqual(config.train_name, "SELECT TRAIN NAME")
-        self.assertEqual(config.passenger_count, 1)
+        self.assertEqual(template["journey_date"], "")
+        self.assertEqual(template["train_name"], "")
+        self.assertNotIn("booking_open_date", template)
+        self.assertNotIn("booking_open_time", template)
+        self.assertNotIn("2099", json.dumps(template))
 
     def test_valid_configuration(self):
         config = validate_booking_config(valid_config())
         self.assertEqual(config.origin, "Dhaka")
         self.assertEqual(config.journey_date, date(2027, 1, 30))
+        self.assertEqual(config.booking_open_date, date(2027, 1, 23))
+        self.assertEqual(config.booking_open_time.isoformat(), "08:00:00")
         self.assertEqual(config.passenger_count, 4)
         self.assertEqual(config.display_dict()["journey_date"], "30-Jan-2027")
 
     def test_invalid_dates_and_times_are_rejected(self):
         for key, value in (
             ("journey_date", "not-a-date"),
-            ("booking_open_date", "2027/01/20"),
-            ("booking_open_time", "25:00:00"),
         ):
             with self.subTest(key=key):
                 data = valid_config()
@@ -91,10 +95,24 @@ class BookingConfigTests(unittest.TestCase):
                 with self.assertRaises(BookingConfigError):
                     validate_booking_config(data)
 
-    def test_journey_must_follow_booking_open_date(self):
+    def test_old_manual_booking_open_values_are_ignored(self):
         data = valid_config()
-        data["journey_date"] = "19-Jan-2027"
-        with self.assertRaises(BookingConfigError):
+        data["booking_open_date"] = "2099-01-01"
+        data["booking_open_time"] = "not a time"
+
+        config = validate_booking_config(data)
+
+        self.assertEqual(config.booking_open_date, date(2027, 1, 23))
+        self.assertEqual(config.booking_open_time.isoformat(), "08:00:00")
+
+    def test_past_and_old_placeholder_journey_dates_are_rejected(self):
+        data = valid_config()
+        data["journey_date"] = "01-Jan-2020"
+        with self.assertRaisesRegex(BookingConfigError, "cannot be in the past"):
+            validate_booking_config(data)
+
+        data["journey_date"] = "2099-01-02"
+        with self.assertRaisesRegex(BookingConfigError, "first-run placeholder"):
             validate_booking_config(data)
 
     def test_first_run_copies_legacy_config_without_removing_source(self):

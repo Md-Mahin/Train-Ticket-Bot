@@ -35,7 +35,7 @@ From PowerShell in the project directory:
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\venv\Scripts\python.exe -m pip install -U pip
-.\venv\Scripts\python.exe -m pip install playwright
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 The project virtual environment is expected at `.\venv\`. The workflow uses
@@ -43,11 +43,13 @@ the detected default Chrome or Edge installation and does not need a separate
 Playwright browser download.
 
 Writable settings are stored in `%APPDATA%\TrainTicketBot\booking_config.json`.
-The persistent browser profile is stored in
-`%LOCALAPPDATA%\TrainTicketBot\edge_profile`. On first run, an existing source
-`booking_config.json` or `edge_profile` is copied only if its corresponding
-per-user destination does not exist; source data is left in place. An existing
-per-user config or profile always takes precedence. If no source config exists,
+The persistent Edge profile is stored in
+`%LOCALAPPDATA%\TrainTicketBot\edge_profile`. Chrome is launched without a
+`--user-data-dir` override, so it uses the installed browser's normal profile;
+the application does not copy or modify Chrome profile data. On first run, an
+existing source `booking_config.json` or `edge_profile` is copied only if its
+corresponding per-user destination does not exist; source data is left in
+place. An existing per-user config or profile always takes precedence. If no source config exists,
 the neutral `booking_config.example.json` is copied once as a starting point.
 The CLI `--config` option continues to use the path supplied by the user.
 
@@ -57,11 +59,14 @@ The CLI `--config` option continues to use the path supplied by the user.
 .\start_edge.ps1
 ```
 
-This starts the detected default browser with a project profile and
-localhost-only CDP at `http://127.0.0.1:9222`. Complete login and CAPTCHA
-manually. Keep the browser open and leave the website at the page you want to
-inspect. Google Chrome and Microsoft Edge are supported; other default browsers
-produce a clear unsupported-browser error.
+This starts the detected default browser with localhost-only CDP at
+`http://127.0.0.1:9222` and opens the Railway site. Edge keeps its existing
+persistent project profile. Chrome uses its normal profile, preserves existing
+tabs, and opens Railway in a new tab. Complete login and CAPTCHA manually.
+Chrome 136 and newer disable remote debugging for the normal profile, so those
+versions cannot attach Playwright over CDP under this profile-preserving
+configuration. Google Chrome and Microsoft Edge are supported; other default
+browsers produce a clear unsupported-browser error.
 
 ## Run the Application
 
@@ -74,14 +79,19 @@ template:
   "from": "Dhaka",
   "to": "Cox's Bazar",
   "journey_date": "30-Jan-2027",
-  "booking_open_date": "20-Jan-2027",
-  "booking_open_time": "08:00:00",
   "timezone": "Asia/Dhaka",
   "train_name": "COX'S BAZAR EXPRESS",
   "travel_class": "AC_S",
   "passenger_count": 4
 }
 ```
+
+The ticket release is calculated automatically as seven calendar days before
+the journey date at 08:00 Asia/Dhaka. Existing `booking_open_date` and
+`booking_open_time` values are ignored; they are not changed in your saved
+configuration. Journey dates in the past and the old 2099 example placeholder
+are rejected. The first-run template leaves journey date and train name blank
+until you choose real values.
 
 Start the complete scheduled workflow:
 
@@ -96,8 +106,8 @@ Use another configuration file:
 ```
 
 The application validates the configuration, displays it, and waits for an
-explicit `y` confirmation before waiting for the configured Bangladesh local
-opening time. This is the command that can perform the configured visible
+explicit `y` confirmation before waiting for the calculated Bangladesh Railway
+ticket release time. This is the command that can perform the configured visible
 search and attempt seat selection. If the seat map is closed, the workflow
 re-verifies the exact train and class, then clicks that class's visible
 `BOOK NOW` control to open the seat panel.
@@ -212,7 +222,7 @@ claims a cause.
 3. Confirm `booking_config.json` before running `--run`.
 4. Keep the default browser open at the official Railway homepage or search form.
 5. The application waits locally without refreshing or repeatedly polling.
-6. At the configured time, it uses the normal visible search form.
+6. At the calculated release time, it uses the normal visible search form.
 7. It matches the exact configured train, route, journey date, and class.
 8. It opens the exact train and class seat panel through that result's visible
    `BOOK NOW` control when the panel is closed.

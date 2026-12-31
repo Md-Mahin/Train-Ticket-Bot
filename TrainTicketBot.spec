@@ -24,6 +24,8 @@ customtkinter_datas = collect_data_files("customtkinter")
 datas = without_downloaded_browsers(playwright_datas)
 datas += without_downloaded_browsers(customtkinter_datas)
 datas.append((str(PROJECT_ROOT / "booking_config.example.json"), "."))
+datas.append((str(PROJECT_ROOT / "train_logo_header.png"), "."))
+datas.append((str(PROJECT_ROOT / "train_logo.ico"), "."))
 binaries = without_downloaded_browsers(playwright_binaries)
 
 a = Analysis(
@@ -46,6 +48,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="TrainTicketBot",
+    icon=str(PROJECT_ROOT / "train_logo.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

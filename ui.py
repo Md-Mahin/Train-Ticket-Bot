@@ -5,9 +5,12 @@ existing workflow on a background thread.
 """
 
 import calendar
+import ctypes
 from datetime import date
+from pathlib import Path
 from queue import Empty, Queue
 import re
+import sys
 from threading import Thread
 import tkinter as tk
 
@@ -18,10 +21,17 @@ from booking_config import (
     BookingConfig,
     BookingConfigError,
     load_booking_config,
+    initialize_default_booking_config,
     validate_booking_config,
 )
 from app_controller import AutomationController
 from browser_manager import start_default_browser
+
+APP_USER_MODEL_ID = "TrainTicketBot.RailwayTicketAssistant"
+if sys.platform == "win32":
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+        APP_USER_MODEL_ID
+    )
 
 PASSENGER_COUNTS = ("1", "2", "3", "4")
 # Passenger stations from Bangladesh Railway's official major-stations page;
@@ -95,7 +105,7 @@ TRAVEL_CLASSES = (
 # suspension. Labels use the Railway ticket-search spelling where established.
 TRAIN_NAMES = (
     "SUBORNO EXPRESS (701)", "SUBORNO EXPRESS (702)",
-    "MOHANAGAR GODULI (703)", "MOHANAGAR PROVATI (704)",
+    "MAHANAGAR GODHULI (703)", "MAHANAGAR PROVATI (704)",
     "EKOTA EXPRESS (705)", "EKOTA EXPRESS (706)",
     "TISTA EXPRESS (707)", "TISTA EXPRESS (708)",
     "PARABAT EXPRESS (709)", "PARABAT EXPRESS (710)",
@@ -221,7 +231,7 @@ def create_runtime_booking_config(
     config_path=DEFAULT_CONFIG_PATH,
 ) -> BookingConfig:
     """Build a validated in-memory config using saved booking-time settings."""
-    saved_config = load_booking_config(config_path)
+    initialize_default_booking_config(config_path)
 
     if not isinstance(origin, str) or not origin.strip():
         raise BookingConfigError("Missing required text field: from / origin")
@@ -240,9 +250,7 @@ def create_runtime_booking_config(
             "from": origin,
             "to": destination,
             "journey_date": journey_date,
-            "booking_open_date": saved_config.booking_open_date.isoformat(),
-            "booking_open_time": saved_config.booking_open_time.isoformat(),
-            "timezone": saved_config.timezone,
+            "timezone": "Asia/Dhaka",
             "train_name": train_name,
             "travel_class": travel_class,
             "passenger_count": passenger_count,
@@ -257,6 +265,14 @@ class RailwayTicketAssistantApp(ctk.CTk):
         self.title("Railway Ticket Assistant")
         self.geometry("760x700")
         self.minsize(560, 590)
+
+        icon_path = Path(__file__).resolve().parent / "train_logo.ico"
+        self.iconbitmap(str(icon_path))
+        self.iconbitmap(default=str(icon_path))
+
+        logo_path = Path(__file__).resolve().parent / "train_logo_header.png"
+        # Keep the header image alive for the lifetime of its Tk label.
+        self._logo_image = tk.PhotoImage(file=str(logo_path))
 
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
@@ -284,21 +300,27 @@ class RailwayTicketAssistantApp(ctk.CTk):
 
         header = ctk.CTkFrame(page, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", pady=(4, 20))
-        header.grid_columnconfigure(0, weight=1)
+        header.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            header,
+            text="",
+            image=self._logo_image,
+        ).grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 14))
 
         ctk.CTkLabel(
             header,
             text="Railway Ticket Assistant",
             font=ctk.CTkFont(size=27, weight="bold"),
             anchor="w",
-        ).grid(row=0, column=0, sticky="ew")
+        ).grid(row=0, column=1, sticky="ew")
         ctk.CTkLabel(
             header,
             text="Enter your journey details to prepare a ticket search.",
             font=ctk.CTkFont(size=14),
             text_color=("gray35", "gray70"),
             anchor="w",
-        ).grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        ).grid(row=1, column=1, sticky="ew", pady=(5, 0))
 
         self._build_usage_guide(page, row=1)
 

@@ -1,42 +1,41 @@
-# Python
+﻿# Python
 __pycache__/
 *.py[cod]
 *.pyo
 
-# Virtual environment
+# Virtual environments
 venv/
 .venv/
 
-# Microsoft Edge dedicated browser profile
-edge_profile/
-
-# Playwright artifacts
-playwright-report/
-test-results/
-blob-report/
-
-# Environment variables and secrets
+# Local settings and credentials
+booking_config.json
 .env
 .env.*
 !.env.example
+*.pem
+*.p12
+*.pfx
+*.key
 
-# Logs
-*.log
+# Browser data and profiles
+browser_profile/
+chrome_profile/
+edge_profile/
+
+# Generated builds and installers
+build/
+dist/
+installer_output/
+
+# Test and runtime output
+playwright-report/
+test-results/
+blob-report/
 logs/
+*.log
 
-# IDE
+# Editors and Windows metadata
 .vscode/
 .idea/
-
-# OS files
 .DS_Store
 Thumbs.db
-
-
-venv/
-__pycache__/
-*.pyc
-edge_profile/
-browser_profile/
-.env
-*.log

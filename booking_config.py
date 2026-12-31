@@ -10,6 +10,9 @@ from app_paths import booking_config_path
 DEFAULT_CONFIG_PATH = booking_config_path()
 LEGACY_CONFIG_PATH = Path(__file__).with_name("booking_config.json")
 CONFIG_TEMPLATE_PATH = Path(__file__).with_name("booking_config.example.json")
+BOOKING_RELEASE_DAYS = 7
+BOOKING_RELEASE_TIME = time(8, 0)
+PLACEHOLDER_JOURNEY_DATE = date(2099, 1, 2)
 
 
 def dhaka_timezone() -> timezone:
@@ -28,25 +31,27 @@ class BookingConfig:
     origin: str
     destination: str
     journey_date: date
-    booking_open_date: date
-    booking_open_time: time
     timezone: str
     train_name: str
     travel_class: str
     passenger_count: int = 4
 
     @property
+    def booking_open_date(self) -> date:
+        """Compatibility alias for the calculated seven-day release date."""
+        return self.journey_date - timedelta(days=BOOKING_RELEASE_DAYS)
+
+    @property
+    def booking_open_time(self) -> time:
+        """Compatibility alias for Bangladesh Railway's 08:00 release time."""
+        return BOOKING_RELEASE_TIME
+
+    @property
     def booking_opening(self) -> datetime:
-        try:
-            timezone = dhaka_timezone() if self.timezone == "Asia/Dhaka" else ZoneInfo(self.timezone)
-        except ZoneInfoNotFoundError as error:
-            raise BookingConfigError(
-                f"Unknown timezone: {self.timezone}"
-            ) from error
         return datetime.combine(
             self.booking_open_date,
             self.booking_open_time,
-            timezone,
+            dhaka_timezone(),
         )
 
     def display_dict(self) -> dict[str, str | int]:
@@ -100,29 +105,20 @@ def validate_booking_config(data: Mapping[str, object]) -> BookingConfig:
         _required_text(data, "journey_date"),
         "journey_date",
     )
-    booking_open_date = _parse_date(
-        _required_text(data, "booking_open_date"),
-        "booking_open_date",
-    )
-
-    opening_time_text = _required_text(data, "booking_open_time")
-    try:
-        booking_open_time = time.fromisoformat(opening_time_text)
-    except ValueError as error:
-        raise BookingConfigError(
-            "booking_open_time must use HH:MM:SS or HH:MM."
-        ) from error
-
     passenger_count = data.get("passenger_count", 4)
     if type(passenger_count) is not int or not 1 <= passenger_count <= 4:
         raise BookingConfigError(
             "passenger_count must be an integer from 1 to 4."
         )
 
-    if journey_date <= booking_open_date:
+    if journey_date == PLACEHOLDER_JOURNEY_DATE:
         raise BookingConfigError(
-            "journey_date must be after booking_open_date."
+            "The saved journey date is the old first-run placeholder. Set a "
+            "real journey date in the booking configuration."
         )
+
+    if journey_date < datetime.now(dhaka_timezone()).date():
+        raise BookingConfigError("Journey date cannot be in the past.")
 
     if timezone_name == "Asia/Dhaka":
         dhaka_timezone()
@@ -138,8 +134,6 @@ def validate_booking_config(data: Mapping[str, object]) -> BookingConfig:
         origin=origin,
         destination=destination,
         journey_date=journey_date,
-        booking_open_date=booking_open_date,
-        booking_open_time=booking_open_time,
         timezone=timezone_name,
         train_name=train_name,
         travel_class=travel_class,

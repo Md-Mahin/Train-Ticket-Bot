@@ -2,9 +2,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 
-from booking_config import BookingConfigError, load_booking_config
+from booking_config import BookingConfigError
 from ui import (
     COACH_INFO_HELP,
     IMPORTANT_NOTES,
@@ -131,7 +131,6 @@ class RuntimeGuiConfigurationTests(unittest.TestCase):
         )
 
     def test_builds_runtime_config_from_gui_values_and_saved_timing(self):
-        saved_config = load_booking_config(self.config_path)
         config = self.make_config()
 
         self.assertEqual(config.origin, "Rajshahi")
@@ -140,9 +139,12 @@ class RuntimeGuiConfigurationTests(unittest.TestCase):
         self.assertEqual(config.train_name, "PADMA EXPRESS")
         self.assertEqual(config.travel_class, "S_CHAIR")
         self.assertEqual(config.passenger_count, 2)
-        self.assertEqual(config.booking_open_date, saved_config.booking_open_date)
-        self.assertEqual(config.booking_open_time, saved_config.booking_open_time)
-        self.assertEqual(config.timezone, saved_config.timezone)
+        self.assertEqual(
+            config.booking_open_date,
+            config.journey_date - timedelta(days=7),
+        )
+        self.assertEqual(config.booking_open_time.isoformat(), "08:00:00")
+        self.assertEqual(config.timezone, "Asia/Dhaka")
 
     def test_accepts_all_passenger_counts(self):
         for count in range(1, 5):
@@ -187,6 +189,20 @@ class RuntimeGuiConfigurationTests(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 with self.assertRaises(BookingConfigError):
                     self.make_config(**overrides)
+
+    def test_gui_ignores_legacy_placeholder_release_values_without_overwriting(self):
+        saved_config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        saved_config["journey_date"] = "2099-01-02"
+        saved_config["booking_open_date"] = "2099-01-01"
+        saved_config["booking_open_time"] = "00:00:00"
+        self.config_path.write_text(json.dumps(saved_config), encoding="utf-8")
+        previous_contents = self.config_path.read_bytes()
+
+        config = self.make_config(journey_date="2027-01-05")
+
+        self.assertEqual(config.booking_open_date, date(2026, 12, 29))
+        self.assertEqual(config.booking_open_time.isoformat(), "08:00:00")
+        self.assertEqual(self.config_path.read_bytes(), previous_contents)
 
 
 if __name__ == "__main__":

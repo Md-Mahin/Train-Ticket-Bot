@@ -38,3 +38,10 @@ def edge_profile_path(
     environment: Mapping[str, str] | None = None,
 ) -> Path:
     return local_app_directory(environment) / "edge_profile"
+
+
+def chrome_profile_path(
+    environment: Mapping[str, str] | None = None,
+) -> Path:
+    """Return the persistent, app-owned Chrome user-data directory."""
+    return local_app_directory(environment) / "chrome_profile"
