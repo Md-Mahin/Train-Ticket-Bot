@@ -1,294 +1,182 @@
-# Bangladesh Railway Smart Ticket Assistant
+# Train Ticket Bot
 
-A Python and Playwright assistant for the official Bangladesh Railway
-e-ticket website. It can schedule a normal visible search, identify exactly
-four available seats, and select those exact seats after complete validation.
-It never completes payment or final booking.
+A Windows desktop assistant for Bangladesh Railway's official
+e-ticketing website. Train Ticket Bot helps users prepare a journey,
+find a specified train, check available classes, and select seats
+through a browser they control.
+
+> **Important:** This application assists with the booking workflow. You
+> remain responsible for reviewing the journey and completing any final
+> confirmation and payment yourself.
+
+## Download
+
+**Latest release:** [Train Ticket Bot
+v1.0.0](https://github.com/Md-Mahin/Train-Ticket-Bot/releases/tag/v1.0.0)
+
+**Windows x64 download:**
+[TrainTicketBot-Windows-x64.zip](https://github.com/Md-Mahin/Train-Ticket-Bot/releases/download/v1.0.0/TrainTicketBot-Windows-x64.zip)
+
+### Run the Windows application
+
+1.  Download `TrainTicketBot-Windows-x64.zip` from the release page.
+2.  Extract the ZIP to a folder on your computer.
+3.  Open the extracted `TrainTicketBot` folder.
+4.  Run `TrainTicketBot.exe`.
+5.  Follow the instructions displayed in the application.
+
+Keep the extracted folder intact. The EXE depends on the files packaged
+alongside it; moving the EXE by itself may prevent the application from
+starting.
 
 ## Features
 
-- Detects and connects to the Windows HTTPS default browser over localhost CDP on port 9222.
-- Verifies the exact official HTTPS Railway origin.
-- Inspects the visible homepage, login/workflow, train results, and seat map.
-- Requires a manually selected exact train and travel class.
-- Prefers four adjacent seats in one coach, then any four in one coach, then
-  combines coaches.
-- Uses two immediate local DOM observations to detect changed or conflicting seat state.
-- Reports mismatches, incomplete coach coverage, stale observations, and unsafe context.
-- Supports the scheduled `--run` workflow.
-- Searches the normal visible search form and matches only one exact train.
-- Supports adjacent seats, one-coach seats, and cross-coach seats.
-- Can click only the verified intended seat buttons and verify selected state.
-- Never logs in automatically, solves CAPTCHA, submits final confirmation, enters OTP, or pays.
+-   **Desktop interface:** A Windows GUI titled *Railway Ticket
+    Assistant*.
+-   **Browser choice:** Supports Google Chrome and Microsoft Edge.
+-   **Train search:** Enter the train name you want to travel on.
+-   **Availability checking:** Inspect the available ticket classes for
+    the selected train and journey.
+-   **Seat selection assistance:** Helps select four seats for the same
+    train, journey date, and class. It prioritizes four adjacent seats
+    when available; other four-seat arrangements may be used when
+    necessary.
+-   **User-controlled final steps:** You retain control of final booking
+    confirmation and payment.
 
-## System Requirements
+Availability can change while you are using the railway website. A seat
+shown as available may be selected by another passenger before you
+finish.
 
-- Windows
-- Google Chrome or Microsoft Edge as the Windows default browser
-- Python 3.14 or compatible
-- Playwright for Python
+## Important booking behavior
 
-## Setup
+-   The intended booking is for **four passengers** on the **same train,
+    journey date, and class**.
+-   The assistant does not intentionally reduce the requested passenger
+    count.
+-   Four adjacent seats are preferred when available. If they are
+    unavailable, the assistant can consider other four-seat
+    arrangements.
+-   You must review the selected train, date, class, passenger details,
+    and seats before proceeding.
+-   Login, final confirmation, and payment remain under your control.
 
-From PowerShell in the project directory:
+## Browser and login
 
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\venv\Scripts\python.exe -m pip install -U pip
-.\venv\Scripts\python.exe -m pip install -r requirements.txt
-```
+Train Ticket Bot works with Google Chrome and Microsoft Edge. It uses
+browser automation to interact with the official Bangladesh Railway
+e-ticketing website.
 
-The project virtual environment is expected at `.\venv\`. The workflow uses
-the detected default Chrome or Edge installation and does not need a separate
-Playwright browser download.
+Use the browser option you prefer and follow the application's on-screen
+instructions. Keep your browser profile and session data private. Do not
+share profile folders, cookies, or login information.
 
-Writable settings are stored in `%APPDATA%\TrainTicketBot\booking_config.json`.
-The persistent Edge profile is stored in
-`%LOCALAPPDATA%\TrainTicketBot\edge_profile`. Chrome is launched without a
-`--user-data-dir` override, so it uses the installed browser's normal profile;
-the application does not copy or modify Chrome profile data. On first run, an
-existing source `booking_config.json` or `edge_profile` is copied only if its
-corresponding per-user destination does not exist; source data is left in
-place. An existing per-user config or profile always takes precedence. If no source config exists,
-the neutral `booking_config.example.json` is copied once as a starting point.
-The CLI `--config` option continues to use the path supplied by the user.
+If the railway website changes its layout or behavior, some automation
+steps may need an application update.
 
-## Start the default browser
+## Journey scheduling
 
-```powershell
-.\start_edge.ps1
-```
+The application uses the Bangladesh Railway advance-ticket schedule
+configured for the project: the journey date is calculated as **seven
+calendar days ahead**, with the booking workflow scheduled for **08:00
+Asia/Dhaka time**.
 
-This starts the detected default browser with localhost-only CDP at
-`http://127.0.0.1:9222` and opens the Railway site. Edge keeps its existing
-persistent project profile. Chrome uses its normal profile, preserves existing
-tabs, and opens Railway in a new tab. Complete login and CAPTCHA manually.
-Chrome 136 and newer disable remote debugging for the normal profile, so those
-versions cannot attach Playwright over CDP under this profile-preserving
-configuration. Google Chrome and Microsoft Edge are supported; other default
-browsers produce a clear unsupported-browser error.
+Always verify the current railway announcement and the journey date
+shown by the official website. Railway policies and release schedules
+can change.
 
-## Run the Application
+## Source code
 
-Configure `%APPDATA%\TrainTicketBot\booking_config.json` with your exact
-requirements. The `booking_config.example.json` file is a neutral first-run
-template:
+Repository:
+[github.com/Md-Mahin/Train-Ticket-Bot](https://github.com/Md-Mahin/Train-Ticket-Bot)
 
-```json
-{
-  "from": "Dhaka",
-  "to": "Cox's Bazar",
-  "journey_date": "30-Jan-2027",
-  "timezone": "Asia/Dhaka",
-  "train_name": "COX'S BAZAR EXPRESS",
-  "travel_class": "AC_S",
-  "passenger_count": 4
-}
-```
+The repository contains the application source code, tests, example
+configuration, and Windows build files.
 
-The ticket release is calculated automatically as seven calendar days before
-the journey date at 08:00 Asia/Dhaka. Existing `booking_open_date` and
-`booking_open_time` values are ignored; they are not changed in your saved
-configuration. Journey dates in the past and the old 2099 example placeholder
-are rejected. The first-run template leaves journey date and train name blank
-until you choose real values.
+### Run from source (developers)
 
-Start the complete scheduled workflow:
+1.  Install a compatible version of Python and Git for Windows.
 
-```powershell
-.\venv\Scripts\python.exe .\main.py --run
-```
+2.  Clone the repository:
 
-Use another configuration file:
+    ``` powershell
+    git clone https://github.com/Md-Mahin/Train-Ticket-Bot.git
+    cd Train-Ticket-Bot
+    ```
 
-```powershell
-.\venv\Scripts\python.exe .\main.py --run --config "C:\path\to\booking.json"
-```
+3.  Create and activate a virtual environment:
 
-The application validates the configuration, displays it, and waits for an
-explicit `y` confirmation before waiting for the calculated Bangladesh Railway
-ticket release time. This is the command that can perform the configured visible
-search and attempt seat selection. If the seat map is closed, the workflow
-re-verifies the exact train and class, then clicks that class's visible
-`BOOK NOW` control to open the seat panel.
-Before each seat click, the workflow rechecks that seat's visible state and
-requires it to be enabled and reliably classified as `AVAILABLE`. It verifies
-the visible `SELECTED` state after each click. On failure, it attempts rollback
-only for seats whose selection by this assistant was confirmed; if rollback
-cannot be verified safely, it stops and reports the possible partial selection
-for manual inspection.
+    ``` powershell
+    py -m venv venv
+    .\venv\Scripts\Activate.ps1
+    ```
 
-Check the default-browser connection:
+4.  Install the project dependencies:
 
-```powershell
-.\venv\Scripts\python.exe .\main.py --check-connection
-```
+    ``` powershell
+    python -m pip install --upgrade pip
+    pip install -r requirements.txt
+    ```
 
-Inspect the current homepage:
+5.  Start the application using the project's documented entry point:
 
-```powershell
-.\venv\Scripts\python.exe .\main.py --inspect-homepage
-```
+    ``` powershell
+    python ui.py
+    ```
 
-Inspect the currently visible train results:
+If the project entry point or setup instructions change in a later
+version, follow the instructions in that version's repository.
 
-```powershell
-.\venv\Scripts\python.exe .\main.py
-.\venv\Scripts\python.exe .\main.py --inspect-results
-```
+## Build the Windows application
 
-Inspect a seat map after manually opening it in the default browser:
+The repository includes PyInstaller build configuration and Windows
+build scripts. The published v1.0.0 Windows download is a **one-folder
+application packaged as a ZIP**, not a standalone single-file
+executable.
 
-```powershell
-.\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S
-```
+For a reproducible build, use the build instructions and dependency
+versions documented in the repository. Test the resulting application
+before distributing it.
 
-This inspection may change and restore the visible coach selector to inspect
-listed coaches. It never clicks seats or `BOOK NOW`.
-Seat-map context is verified from the visible seat-map modal and the uniquely
-selected train/class result; a visible heading is supporting evidence, not the
-sole context check. If that link is missing or ambiguous, inspection fails
-closed.
+## Privacy and security
 
-For multiple visible trains, supply the exact full heading:
+-   Do not publish `booking_config.json` or files containing personal
+    journey information.
+-   Do not share Chrome or Edge profile folders, cookies, session files,
+    or credentials.
+-   Do not commit tokens, passwords, or other secrets.
+-   The release ZIP is intended to contain the application and its
+    required runtime files, not your personal browser session.
+-   Download releases only from the project's official GitHub
+    repository.
 
-```powershell
-.\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S --train "PARJOTAK EXPRESS"
-```
+## Limitations and responsible use
 
-Optionally cross-check the journey date:
+-   Ticket availability and seat status are controlled by Bangladesh
+    Railway and can change at any time.
+-   The application cannot guarantee that a ticket or a particular seat
+    will be available.
+-   Website updates, network conditions, browser versions, and
+    railway-side restrictions may affect automation.
+-   Use the official Bangladesh Railway website and follow its terms,
+    booking rules, and payment procedures.
+-   Never rely on automation as a substitute for checking the final
+    booking details yourself.
 
-```powershell
-.\venv\Scripts\python.exe .\main.py --inspect-seat-map --class AC_S --train "PARJOTAK EXPRESS" --journey-date "04-Jan-2027"
-```
+## Support and issues
 
-Inspect the current booking results and (when `--class` is supplied) the
-visible seat map:
+If you encounter a bug:
 
-```powershell
-.\venv\Scripts\python.exe .\main.py --full --class AC_S --train "PARJOTAK EXPRESS"
-```
+1.  Check that you are using the latest release.
+2.  Note your Windows version, browser, and the step where the problem
+    occurred.
+3.  Open an issue in the [GitHub
+    repository](https://github.com/Md-Mahin/Train-Ticket-Bot).
 
-`--full` only inspects; it may change and restore the visible coach selector,
-but never selects seats or clicks `BOOK NOW`. Only `--run` attempts seat selection.
+Do not include passwords, cookies, access tokens, browser profile data,
+or personal passenger information in an issue.
 
-Show CLI help:
+## License
 
-```powershell
-.\venv\Scripts\python.exe .\main.py --help
-```
-
-## Four-Seat Recommendation Rules
-
-1. Use only one exact train, journey date, and travel class.
-2. Prefer four consecutive `AVAILABLE` seat numbers in one coach.
-3. Otherwise prefer four unique `AVAILABLE` seats in one coach.
-4. Otherwise combine unique `AVAILABLE` seats across multiple coaches.
-5. Return insufficient availability if fewer than four are reliably available.
-6. Withhold results for malformed IDs, duplicate conflicts, missing context,
-   coach coverage gaps, or differing observations.
-
-## Seat Status Definitions
-
-- `AVAILABLE`: enabled/clickable and without a conflicting explicit status.
-- `SELECTED`: explicitly selected and consistently disabled.
-- `IN_PROGRESS`: explicitly in progress.
-- `BOOKED`: explicitly booked.
-- `UNAVAILABLE`: disabled without a more specific status.
-- `UNKNOWN`: missing, conflicting, or ambiguous state.
-
-Only `AVAILABLE` seats enter recommendations. The status is a snapshot and can
-change immediately because of concurrent Railway users.
-
-## Concurrent Activity and Mismatches
-
-The inspector takes two immediate, read-only DOM snapshots for the initially
-visible map and two observations for each coach it navigates to. It never
-refreshes, polls, or sends Railway requests. Individual seat states are the
-source for recommendations: only reliably observed `AVAILABLE` seats count.
-A changed seat becomes `UNKNOWN`; class-availability and coach-selector count
-mismatches are informational and do not override seat states. The selector's
-displayed count is not treated as a selectable-seat count. Class-level
-availability is a coarse maximum indicator; a value below four prevents a
-four-seat recommendation, but a difference from observed buttons does not
-invalidate their individual states. Mismatches may be caused by concurrent
-activity, stale data, or inconsistent page data, but the application never
-claims a cause.
-
-## Manual Booking Workflow
-
-1. Start the default browser with `start_edge.ps1`.
-2. Log in and solve CAPTCHA manually.
-3. Confirm `booking_config.json` before running `--run`.
-4. Keep the default browser open at the official Railway homepage or search form.
-5. The application waits locally without refreshing or repeatedly polling.
-6. At the calculated release time, it uses the normal visible search form.
-7. It matches the exact configured train, route, journey date, and class.
-8. It opens the exact train and class seat panel through that result's visible
-   `BOOK NOW` control when the panel is closed.
-9. It selects only the verified intended four seat buttons.
-10. It stops and asks you to complete OTP, payment, and final confirmation manually.
-
-## Safety Limitations
-
-The scheduled workflow may click the exact matched class's visible `BOOK NOW`
-control to open its seat panel. The application does not submit final forms,
-reserve tickets, enter OTP, make payments, or complete final confirmation. It may use the normal
-visible search form and coach selector and may click only four already verified
-seat-number buttons. Authentication cookies, tokens, and credentials are never
-printed or stored by this application.
-
-Authentication is verified only from the visible official-site navigation:
-`Verify Ticket` must link to `/verify-ticket`, `Login` and `Register` must be
-absent, and a non-empty user-name indicator must be the final navigation item.
-Both visible `Login` and `Register` links identify the logged-out state.
-Incomplete or contradictory navigation, public search controls, and visible
-train results alone do not verify authentication.
-
-The application is not a live guarantee of availability and is not an automated
-booking system.
-
-## Error Handling
-
-Important statuses include:
-
-- `NOT_CONNECTED`
-- `NOT_OFFICIAL`
-- `CONTEXT_REQUIRED`
-- `AMBIGUOUS_CONTEXT`
-- `CLASS_NOT_ELIGIBLE`
-- `NOT_VISIBLE`
-- `INCOMPLETE`
-- `UNEXPECTED_DOM`
-- `STALE_OR_UNRELIABLE_OBSERVATION`
-- `INSUFFICIENT_AVAILABILITY`
-
-Browser disconnection, CDP failures, unexpected DOM structures, missing
-controls, and stale elements fail closed with readable messages.
-
-## Tests
-
-Run all unit tests:
-
-```powershell
-.\venv\Scripts\python.exe -m unittest discover -s tests
-```
-
-Compile project modules:
-
-```powershell
-Get-ChildItem -Recurse -Include "*.py" -Exclude "venv" |
-  ForEach-Object { & .\venv\Scripts\python.exe -m py_compile $_.FullName }
-```
-
-The tests use mocked pages and DOM snapshots. Mocked tests do not constitute live
-Railway verification.
-
-## Known Limitations
-
-- Live Railway DOM structures can change; unexpected structures stop safely.
-- The application can inspect only the current visible seat map and coaches
-  reachable through its visible native selector.
-- A displayed ticket count is not proof of actual selectable seats.
-- Cross-coach recommendations require every listed coach to be reliably observed.
-- The second snapshot is immediate and cannot guarantee future availability.
+Check the repository for the applicable license before copying,
+modifying, or redistributing this project.
